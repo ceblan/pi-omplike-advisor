@@ -1,0 +1,136 @@
+# pi-omplike-advisor
+
+A persistent advisor extension for pi: a second model reviews the main agent's work each turn and injects concise advice inline.
+
+## Advisor Extension
+
+The core extension file is [[extensions/advisor.ts]]. It exports a default factory function that registers event hooks, the `/advisor` slash command, and an advisory message renderer.
+
+## Advisor State (on/off)
+
+State persisted to `~/.pi/agent/.advisor-state.json` — a global file shared across all sessions. Enabled by default; disabled with `/advisor off`.
+
+- [[extensions/advisor.ts#loadEnabled]] — reads the JSON file; returns `true` if absent.
+- [[extensions/advisor.ts#saveEnabled]] — writes `{ enabled }` to the file.
+
+## Delivery Model
+
+Advice is emitted at three severities with different delivery semantics.
+
+- **nit** — delivered immediately via `steer` + `triggerTurn`, tagged as raised about an earlier step.
+- **concern / blocker** — always held on first emission, never steered immediately. Reconfirmed on the next review; survivors delivered by the catch-up block.
+
+## AdviseTool
+
+The `advise` tool lives only on the advisor agent. Dedupes by normalized note text and severity rank.
+
+- [[extensions/advisor.ts#AdviseTool]] — class with `execute()` method.
+- Accepts optional `onTrace` callback for tracing `advise` events (deduped, held, delivered).
+
+## AdvisorRuntime
+
+Drives the advisor agent off primary turn deltas, serialized via `#busy`. Self-compacts when context fills.
+
+- [[extensions/advisor.ts#AdvisorRuntime]] — class.
+- Accepts optional `onTrace` callback for tracing `review`, `hold`, and `compact` events.
+
+## Catch-up Block
+
+`runTurnBlock()` stalls the primary's next step while the advisor catches up. Accepts optional `trace` callback for `block` events.
+
+- [[extensions/advisor.ts#runTurnBlock]] — exported function, testable in isolation.
+
+## Tracing with ADVISOR_TRACE
+
+Per-session JSONL audit trail — opt-in via env vars or `modes.json`, co-located with the session file, no new dependencies.
+
+Activation (in priority order — env vars override file config):
+1. `ADVISOR_TRACE=1` / `ADVISOR_TRACE_FILE=/abs/path` (env var)
+2. `modes.json` → `modes.advisor.trace` / `modes.advisor.traceFile` (file)
+
+Example `~/.pi/agent/modes.json`:
+```json
+{
+  "modes": {
+    "advisor": {
+      "provider": "openai-codex",
+      "modelId": "gpt-5.5",
+      "thinkingLevel": "xhigh",
+      "trace": true,
+      "traceFile": "/custom/path/advisor-trace.jsonl"
+    }
+  }
+}
+```
+
+`traceFile` is optional — when omitted, the trace is co-located with the session file.
+
+The trace file is co-located with the pi session JSONL:
+```
+~/.pi/agent/sessions/<project>/<session>.advisor-trace.jsonl
+```
+
+### Trace Event Types
+
+Seven typed event types, each a self-contained JSONL line with common envelope `{ ts, seq, advisorModel, type, ...payload }`.
+
+| Type | When emitted | Key fields |
+|------|-------------|------------|
+| `review` | Each `#drain()` batch completion | outcome, turnsInBatch, heldBefore, heldAfter, stopReason, usage, response (visible text + tool calls; thinking omitted) |
+| `advise` | Each `AdviseTool.execute()` call | severity, note, deduped, held |
+| `deliver` | Each note steered into primary | severity, note, channel, droppedReason |
+| `hold` | Each `runtime.hold()` call | severity, note, escalated |
+| `block` | Each `runTurnBlock()` invocation | terminal, hadHeld, result, deliveredCount |
+| `compact` | Each advisor self-compaction | trigger (proactive/reactive), ctxPctBefore |
+| `session` | Lifecycle (built/reset/dispose) | event, cwd, model |
+
+### Trace Infrastructure
+
+Module-level helpers that power the tracing system. Config is merged from env vars and `modes.json`.
+
+- `loadAdvisorTraceConfig(cwd)` — reads `modes.json` → `modes.advisor.trace` / `modes.advisor.traceFile`; env vars take precedence.
+- `loadModeSpecSync(cwd, modeName)` — synchronous variant of `loadModeSpec` for trace config.
+- `trace(payload)` — module-level helper; no-op when disabled, try/catch swallowed.
+- `resolveTraceFileFromSession(sessionFile)` — derives trace path from session JSONL path.
+- `_traceFile` — module-level var; set from `ctx.sessionManager.getSessionFile()` in `session_start`.
+- `AdvisorRuntime.#usageSnapshot()` — serializable usage snapshot for review events.
+
+## /advisor log Command
+
+Slash command that opens a scrollable TUI overlay showing the trace for the current session.
+
+- `AdvisorLogOverlay` class — renders JSONL events with ANSI color by type/severity.
+- `showAdvisorLog(logFile, ctx)` — async entry point; calls `ctx.ui.custom()`.
+- Color coding: `review:ok` green, `review:failed` red, nit cyan, concern yellow, blocker red, compact magenta.
+- Requires `ADVISOR_TRACE=1` and the session to have produced at least one event.
+- Navigation: ↑↓/jk move cursor, PgUp/PgDn, Home/End, `r` refresh, Esc close.
+- **Cursor + detail view**: `▶` marks the focused line. Enter opens a detail overlay showing the model's visible response (text + tool calls) for `review` events, or a pretty-printed JSON dump for other event types. Thinking content is omitted (internal reasoning, can be huge). Esc returns to the list. Detail view supports ↑↓/jk/PgUp/PgDn/Home/End scrolling.
+
+## Configuration
+
+The advisor model, system prompt, and project-level guidance can all be overridden without modifying the extension source.
+
+### Advisor Model
+
+Defaults to `openrouter/z-ai/glm-5.2`. Override via `modes.json` `"advisor"` entry.
+
+### System Prompt
+
+Bundled default in `DEFAULT_ADVISOR_SYSTEM_PROMPT`. Override with `~/.pi/agent/system-prompts/advisor.md`.
+
+### Project Guidance
+
+`WATCHDOG.md` in cwd is appended to the advisor's system prompt.
+
+## Environment Variables
+
+All env vars are read once at module load. Trace can also be configured via `modes.json` (see [[lat.md/lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE]]).
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ADVISOR_DEBUG` | off | Verbose stderr logging |
+| `ADVISOR_COMPACT_AT` | 80 | % of context window at which advisor self-compacts (50–95) |
+| `ADVISOR_NO_REVIEW` | off | Skip live model review (used by test harness) |
+| `ADVISOR_TRACE` | off | Enable per-session JSONL tracing |
+| `ADVISOR_TRACE_FILE` | — | Override trace file path |
+| `ADVISOR_TRACE_LEVEL` | 1 | Reserved; 2 = extended fields |

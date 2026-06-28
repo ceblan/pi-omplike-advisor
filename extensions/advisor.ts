@@ -41,7 +41,8 @@ import { Agent, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Model, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, createReadOnlyTools } from "@earendil-works/pi-coding-agent";
-import { Container, Text } from "@earendil-works/pi-tui";
+import { Container, Text, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import { resolveModelAndThinking } from "./lib/mode-utils.js";
@@ -134,12 +135,14 @@ export async function runTurnBlock(opts: {
 	signal?: AbortSignal;
 	notify: (msg: string) => void;
 	deliverHeld: (notes: AdvisorNote[], opts?: { terminal?: boolean }) => void;
+	trace?: (payload: Record<string, unknown>) => void;
 }): Promise<number> {
 	const { terminal, runtime } = opts;
 	const baseMs = opts.baseMs ?? 15_000;
 	const capMs = opts.capMs ?? 120_000;
 	if (!terminal && !runtime.hasHeld) return 0;
 
+	const hadHeld = runtime.hasHeld;
 	const timeoutMs = terminal ? capMs : nextBackoffMs(opts.consecutiveBlocks, baseMs, capMs);
 	opts.notify(
 		terminal
@@ -148,12 +151,16 @@ export async function runTurnBlock(opts: {
 	);
 
 	const result = await runtime.waitUntilSettled(timeoutMs, opts.signal);
-	if (result === "aborted") return opts.consecutiveBlocks; // user bailed; keep held + streak
+	if (result === "aborted") {
+		opts.trace?.({ type: "block", terminal, hadHeld, consecutiveIn: opts.consecutiveBlocks, timeoutMs, result: "aborted", consecutiveOut: opts.consecutiveBlocks, deliveredCount: 0 });
+		return opts.consecutiveBlocks; // user bailed; keep held + streak
+	}
 	if (result === "settled") {
 		// Only a successful reconfirmation settles; the advisor has pruned recanted
 		// notes, so #held is the confirmed survivor set.
 		const held = runtime.takeHeld();
 		if (held.length) opts.deliverHeld(held, { terminal });
+		opts.trace?.({ type: "block", terminal, hadHeld, consecutiveIn: opts.consecutiveBlocks, timeoutMs, result: "settled", consecutiveOut: 0, deliveredCount: held.length });
 		return 0;
 	}
 	// timeout OR failed (advisor errored 3x and dropped the reconfirm). Either way
@@ -164,8 +171,10 @@ export async function runTurnBlock(opts: {
 			opts.deliverHeld(held, { terminal: true });
 			opts.notify("advisor didn't reconfirm in time; delivering held advice anyway");
 		}
+		opts.trace?.({ type: "block", terminal, hadHeld, consecutiveIn: opts.consecutiveBlocks, timeoutMs, result, consecutiveOut: 0, deliveredCount: held.length });
 		return 0;
 	}
+	opts.trace?.({ type: "block", terminal, hadHeld, consecutiveIn: opts.consecutiveBlocks, timeoutMs, result, consecutiveOut: opts.consecutiveBlocks + 1, deliveredCount: 0 });
 	return opts.consecutiveBlocks + 1; // mid-run: keep held unconfirmed, lengthen next wait
 }
 
@@ -213,7 +222,10 @@ export class AdviseTool {
 
 	// onAdvice returns true if the note was delivered, false if it was held
 	// (high severity) and should be re-offered/reconfirmed later.
-	constructor(private readonly onAdvice: (note: string, severity?: AdvisorSeverity) => boolean) {}
+	constructor(
+		private readonly onAdvice: (note: string, severity?: AdvisorSeverity) => boolean,
+		private readonly onTrace?: (payload: Record<string, unknown>) => void,
+	) {}
 
 	resetDelivered(): void {
 		this.#delivered.clear();
@@ -234,13 +246,16 @@ export class AdviseTool {
 		const rank = rankOf(args.severity);
 		const prev = this.#delivered.get(key) ?? 0;
 		if (rank <= prev) {
+			this.onTrace?.({ type: "advise", severity: args.severity ?? "nit", note: args.note, deduped: true, held: false });
 			return { content: [{ type: "text", text: "Duplicate advice ignored." }], details: { ...args, dropped: true } };
 		}
 		const delivered = this.onAdvice(args.note, args.severity);
 		if (!delivered) {
-			// Held for reconfirmation: leave undealt so it can re-fire and land later.
+			// Held for reconfirmation. onTrace for held notes is emitted inside
+			// AdvisorRuntime.hold() to capture the escalated flag; skip here.
 			return { content: [{ type: "text", text: "Held pending reconfirmation." }], details: { ...args, held: true } };
 		}
+		this.onTrace?.({ type: "advise", severity: args.severity ?? "nit", note: args.note, deduped: false, held: false });
 		this.#delivered.set(key, rank);
 		return { content: [{ type: "text", text: "Recorded." }], details: { ...args } };
 	}
@@ -450,6 +465,7 @@ export class AdvisorRuntime {
 		private readonly retryDelayMs = 1000,
 		private readonly onDebug?: (...a: unknown[]) => void,
 		compactAtPercent = 80,
+		private readonly onTrace?: (payload: Record<string, unknown>) => void,
 	) {
 		this.compactAtPercent = compactAtPercent;
 	}
@@ -510,9 +526,11 @@ export class AdvisorRuntime {
 		const existing = this.#held.find((n) => dedupeKey(n.note) === key);
 		if (!existing) {
 			this.#held.push({ note, severity });
+			this.onTrace?.({ type: "hold", severity: severity ?? "nit", note, escalated: false });
 		} else if (rankOf(severity) > rankOf(existing.severity)) {
 			// Honor an escalation (e.g. a held concern re-raised as a blocker).
 			existing.severity = severity;
+			this.onTrace?.({ type: "hold", severity: severity ?? "nit", note, escalated: true });
 		}
 	}
 
@@ -610,6 +628,12 @@ export class AdvisorRuntime {
 		return { input, output, cost, contextTokens, contextPercent };
 	}
 
+	/** Serializable usage snapshot for trace events. */
+	#usageSnapshot(): Record<string, unknown> {
+		const u = this.usage;
+		return { input: u.input, output: u.output, cost: u.cost, ctxTok: u.contextTokens, ctxPct: u.contextPercent };
+	}
+
 	/** Queue a rendered primary-turn delta for review. */
 	push(deltaText: string): void {
 		if (this.disposed || !deltaText.trim()) return;
@@ -687,6 +711,7 @@ export class AdvisorRuntime {
 				const pct = this.usage.contextPercent;
 				if (pct !== null && pct >= this.compactAtPercent && this.agent.state.messages.length > 0) {
 					this.onDebug?.("advisor self-compacting (proactive), ctx=", pct, "% >=", this.compactAtPercent, "%");
+					this.onTrace?.({ type: "compact", trigger: "proactive", ctxPctBefore: pct, threshold: this.compactAtPercent });
 					this.#softReset();
 				}
 				let stale = false;
@@ -708,6 +733,7 @@ export class AdvisorRuntime {
 						last = this.agent.state.messages[this.agent.state.messages.length - 1] as AssistantMessage;
 						if (last?.stopReason === "length" && attempt === 0) {
 							this.onDebug?.("advisor context overflow, self-compacting (reactive) and replaying batch fresh");
+							this.onTrace?.({ type: "compact", trigger: "reactive", ctxPctBefore: this.usage.contextPercent, threshold: this.compactAtPercent });
 							this.#softReset();
 							// Roll back any concern/blocker the DISCARDED overflowed attempt held:
 							// it was raised against a truncated view, and offeredKeys was snapshotted
@@ -726,6 +752,7 @@ export class AdvisorRuntime {
 					}
 					if (stale) {
 						this.#reraised = undefined;
+						this.onTrace?.({ type: "review", outcome: "stale", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#held.length, stopReason: null, failures: this.#failures, usage: this.#usageSnapshot(), response: last ? extractResponseText(last) : null });
 						continue;
 					}
 					if (last?.stopReason === "error" || last?.stopReason === "aborted" || last?.stopReason === "length") {
@@ -746,6 +773,7 @@ export class AdvisorRuntime {
 						this.#lastOutcome = "ok";
 						this.#failures = 0;
 						this.onDebug?.("advisor turn done, stop=", last?.stopReason);
+						this.onTrace?.({ type: "review", outcome: "ok", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#held.length, stopReason: last?.stopReason ?? null, failures: 0, usage: this.#usageSnapshot(), response: last ? extractResponseText(last) : null });
 					}
 					this.#reraised = undefined;
 				} catch (e) {
@@ -763,6 +791,7 @@ export class AdvisorRuntime {
 						// reports it (don't deliver held notes as if confirmed).
 						this.#failures = 0;
 						this.#lastOutcome = "failed";
+						this.onTrace?.({ type: "review", outcome: "failed", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#held.length, stopReason: "error", failures: 3, usage: this.#usageSnapshot(), response: null });
 					} else {
 						this.#pending.unshift(...batch);
 						this.#backlog += turns;
@@ -787,6 +816,121 @@ const dbg = (...a: unknown[]) => {
 	if (DEBUG) console.error("[advisor]", ...a);
 };
 const BLOCK_BASE_MS = 15_000;
+
+// ===========================================================================
+// Tracing — per-session JSONL audit trail (opt-in via ADVISOR_TRACE=1 or
+// modes.json "advisor" entry).
+//
+// Each event is a self-contained JSONL line with a common envelope:
+//   { ts, type, seq, advisorModel }
+// plus a per-type payload (review, advise, deliver, hold, block, compact, session).
+//
+// Activation (in priority order — env vars override file config):
+//   1. ADVISOR_TRACE=1 / ADVISOR_TRACE_FILE=/abs/path  (env var)
+//   2. modes.json → modes.advisor.trace / modes.advisor.traceFile  (file)
+//
+// The trace file is co-located with the session JSONL:
+//   ~/.pi/agent/sessions/<project>/<session>.advisor-trace.jsonl
+// This lets the session-browser detect trace existence via existsSync(traceFile).
+// ===========================================================================
+
+let TRACE_ENABLED = !!(process.env.ADVISOR_TRACE || process.env.ADVISOR_TRACE_FILE);
+let TRACE_FILE_OVERRIDE: string | undefined = process.env.ADVISOR_TRACE_FILE ?? undefined;
+let _traceFile: string | undefined; // resolved from session file at session_start
+let _traceSeq = 0;
+let _traceModel: string | undefined; // set when runtime is built
+
+/**
+ * Merge advisor trace config from modes.json into the module-level flags.
+ * Env vars (ADVISOR_TRACE / ADVISOR_TRACE_FILE) always take precedence.
+ * Called once per session_start / ensureRuntime with the current cwd.
+ */
+function loadAdvisorTraceConfig(cwd: string): void {
+	// Env vars already set at module load — if they're present, don't override.
+	const envTrace = !!(process.env.ADVISOR_TRACE || process.env.ADVISOR_TRACE_FILE);
+	if (envTrace) return; // env vars win, nothing to do
+
+	try {
+		const spec = loadModeSpecSync(cwd, "advisor");
+		if (!spec) return;
+		const raw = spec as Record<string, unknown>;
+		if (raw.trace === true || raw.trace === "true" || raw.trace === 1) {
+			TRACE_ENABLED = true;
+		}
+		if (typeof raw.traceFile === "string" && raw.traceFile) {
+			TRACE_FILE_OVERRIDE = raw.traceFile;
+		}
+	} catch {
+		// modes.json is best-effort; env vars are the authoritative path
+	}
+}
+
+/** Synchronous variant of loadModeSpec for trace config (no async needed). */
+function loadModeSpecSync(cwd: string, modeName: string): Record<string, unknown> | undefined {
+	const expandUser = (p: string) => {
+		if (p === "~") return os.homedir();
+		if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+		return p;
+	};
+	const agentDir = process.env.PI_CODING_AGENT_DIR
+		? expandUser(process.env.PI_CODING_AGENT_DIR)
+		: path.join(os.homedir(), ".pi", "agent");
+	const candidates = [path.join(cwd, ".pi", "modes.json"), path.join(agentDir, "modes.json")];
+	for (const modesPath of candidates) {
+		try {
+			const raw = fs.readFileSync(modesPath, "utf8");
+			const parsed = JSON.parse(raw);
+			if (parsed.modes && typeof parsed.modes === "object" && parsed.modes[modeName]) {
+				return parsed.modes[modeName] as Record<string, unknown>;
+			}
+		} catch { continue; }
+	}
+	return undefined;
+}
+
+/** Resolve the trace file path from the current session JSONL path. */
+function resolveTraceFileFromSession(sessionFile: string): string {
+	// Co-locate: <session>.jsonl → <session>.advisor-trace.jsonl
+	return sessionFile.replace(/\.jsonl$/, ".advisor-trace.jsonl");
+}
+
+/** Extract readable text from an AssistantMessage for trace storage. Omits thinking (internal reasoning, can be huge). */
+function extractResponseText(msg: AssistantMessage): string {
+	const parts: string[] = [];
+	for (const block of msg.content) {
+		if (block.type === "text") {
+			parts.push((block as { text: string }).text);
+		} else if (block.type === "thinking") {
+			// Omit: thinking is internal reasoning, not part of the visible response,
+			// and can be thousands of tokens — would bloat trace files.
+		} else if (block.type === "toolCall") {
+			const tc = block as { name: string; arguments: Record<string, unknown> };
+			parts.push(`[tool: ${tc.name}]\n${JSON.stringify(tc.arguments, null, 2)}`);
+		}
+	}
+	return parts.join("\n") || "(empty response)";
+}
+
+/**
+ * Append one JSONL trace event. Best-effort: never throws into the hot path.
+ * No-op when tracing is disabled or no trace file is resolved yet.
+ */
+function trace(payload: Record<string, unknown>): void {
+	if (!TRACE_ENABLED) return;
+	const filePath = TRACE_FILE_OVERRIDE ?? _traceFile;
+	if (!filePath) return;
+	try {
+		const line = JSON.stringify({
+			ts: new Date().toISOString(),
+			seq: _traceSeq++,
+			advisorModel: _traceModel ?? null,
+			...payload,
+		});
+		fs.appendFileSync(filePath, line + "\n");
+	} catch {
+		// Swallow: trace is best-effort, never blocks the main agent
+	}
+}
 const BLOCK_CAP_MS = 120_000;
 
 // Set by the handoff extension (pi-amplike) via the same Symbol.for key while a
@@ -974,6 +1118,7 @@ export default function (pi: ExtensionAPI) {
 		// the brand-new session.
 		if (handoffInProgress()) {
 			dbg("handoff in progress, dropping advice", severity, JSON.stringify(note).slice(0, 80));
+			trace({ type: "deliver", severity: severity ?? "nit", note, channel: "nit-now", stale: true, finalAnswerGuidance: false, triggerTurn: false, droppedReason: "handoff" });
 			return true;
 		}
 		// Drop late callbacks the session has moved past: advisor turned off, or a
@@ -981,6 +1126,7 @@ export default function (pi: ExtensionAPI) {
 		// Report "delivered" so AdviseTool doesn't keep re-firing it.
 		if (!enabled || (runtime && !runtime.acceptingAdvice)) {
 			dbg("dropping stale/disabled advice", severity, JSON.stringify(note).slice(0, 80));
+			trace({ type: "deliver", severity: severity ?? "nit", note, channel: "nit-now", stale: true, finalAnswerGuidance: false, triggerTurn: false, droppedReason: enabled ? "stale-epoch" : "disabled" });
 			return true;
 		}
 
@@ -1007,7 +1153,9 @@ export default function (pi: ExtensionAPI) {
 		dbg("deliverAdvice nit", JSON.stringify(note).slice(0, 120));
 		const notes: AdvisorNote[] = [{ note, severity }];
 		const content = formatAdvisoryContent(notes, { stale: true, finalAnswer: currentTurnTerminal });
-		pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes } }, { deliverAs: "steer", triggerTurn: !autoResumeSuppressed });
+		const triggerNow = !autoResumeSuppressed;
+		pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes } }, { deliverAs: "steer", triggerTurn: triggerNow });
+		trace({ type: "deliver", severity: severity ?? "nit", note, channel: "nit-now", stale: true, finalAnswerGuidance: currentTurnTerminal, triggerTurn: triggerNow, droppedReason: null });
 		return true;
 	}
 
@@ -1017,7 +1165,9 @@ export default function (pi: ExtensionAPI) {
 		for (const n of notes) {
 			dbg("deliverHeld", n.severity, JSON.stringify(n.note).slice(0, 120));
 			const content = formatAdvisoryContent([n], { finalAnswer: !!opts?.terminal });
-			pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes: [n] } }, { deliverAs: "steer", triggerTurn: !autoResumeSuppressed });
+			const triggerNow = !autoResumeSuppressed;
+			pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes: [n] } }, { deliverAs: "steer", triggerTurn: triggerNow });
+			trace({ type: "deliver", severity: n.severity ?? "nit", note: n.note, channel: "held-survivor", stale: false, finalAnswerGuidance: !!opts?.terminal, triggerTurn: triggerNow, droppedReason: null });
 			// Record at the real delivery point (onAdvice→false never recorded it), so a
 			// later same-or-lower-severity repeat is deduped.
 			adviseTool?.markDelivered(n.note, n.severity);
@@ -1025,6 +1175,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function teardown(): void {
+		trace({ type: "session", event: "dispose", cwd: builtForCwd ?? "", model: activeModelLabel ?? null });
 		runtime?.dispose();
 		runtime = undefined;
 		adviseTool = undefined;
@@ -1040,7 +1191,15 @@ export default function (pi: ExtensionAPI) {
 	// clear its context so the next delta replays fresh. Used by both the
 	// session_start handler and the handoff session-replaced signal so the two
 	// paths can't drift.
-	function resetAdvisorState(): void {
+	function resetAdvisorState(ctx?: { sessionManager?: { getSessionFile?: () => string | undefined } }): void {
+		// Update the trace file path if the session has changed (fork, resume, new).
+		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE && ctx) {
+			try {
+				const sf = ctx.sessionManager?.getSessionFile?.();
+				if (sf) _traceFile = resolveTraceFileFromSession(sf);
+			} catch {}
+		}
+		trace({ type: "session", event: "reset", model: activeModelLabel ?? null });
 		runtime?.reset();
 		pendingUserPrompt = undefined;
 		consecutiveBlocks = 0;
@@ -1054,6 +1213,9 @@ export default function (pi: ExtensionAPI) {
 		modelRegistry: any;
 		model: any;
 	}): Promise<AdvisorRuntime | undefined> {
+		// Merge trace config from modes.json (env vars take precedence).
+		loadAdvisorTraceConfig(ctx.cwd);
+
 		if (runtime && builtForCwd === ctx.cwd) return runtime;
 		if (runtime && builtForCwd !== ctx.cwd) teardown();
 
@@ -1077,7 +1239,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (!model) return undefined;
 
-		adviseTool = new AdviseTool(deliverAdvice);
+		adviseTool = new AdviseTool(deliverAdvice, trace);
 		const agent = buildAdvisorAgent({
 			cwd: ctx.cwd,
 			model,
@@ -1089,10 +1251,12 @@ export default function (pi: ExtensionAPI) {
 		// ADVISOR_COMPACT_AT: % of the advisor's context window at which it self-
 		// compacts (clamped 50..95; default 80).
 		const compactAt = Math.min(95, Math.max(50, Number(process.env.ADVISOR_COMPACT_AT) || 80));
-		runtime = new AdvisorRuntime(agent, adviseTool, 1000, dbg, compactAt);
+		runtime = new AdvisorRuntime(agent, adviseTool, 1000, dbg, compactAt, trace);
 		activeModelLabel = `${model.provider}/${model.id}`;
 		builtForCwd = ctx.cwd;
+		_traceModel = activeModelLabel;
 		dbg("built advisor runtime, model=", activeModelLabel);
+		trace({ type: "session", event: "built", cwd: ctx.cwd, model: activeModelLabel });
 		return runtime;
 	}
 
@@ -1155,6 +1319,7 @@ export default function (pi: ExtensionAPI) {
 				} catch {}
 			},
 			deliverHeld,
+			trace,
 		});
 		// If the user aborted (Escape) around the block, suppress auto-resume so a late
 		// advisor callback from the still-running review can't restart the stopped run.
@@ -1163,10 +1328,19 @@ export default function (pi: ExtensionAPI) {
 
 	// Re-prime the advisor when the primary transcript is rewritten.
 	pi.on("session_compact", () => runtime?.reset());
-	pi.on("session_start", (event) => {
+	pi.on("session_start", (event, ctx) => {
+		// Merge trace config from modes.json (env vars take precedence).
+		loadAdvisorTraceConfig((ctx as any).cwd ?? process.cwd());
+		// Always refresh the trace file path on startup so the first session gets it.
+		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE) {
+			try {
+				const sf = (ctx as any).sessionManager?.getSessionFile?.();
+				if (sf) _traceFile = resolveTraceFileFromSession(sf);
+			} catch {}
+		}
 		// new/resume/fork replace history; a plain startup/reload keeps it.
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			resetAdvisorState();
+			resetAdvisorState(ctx as any);
 		}
 	});
 
@@ -1174,7 +1348,16 @@ export default function (pi: ExtensionAPI) {
 	// (low-level sessionManager.newSession()), so reset off this explicit signal.
 	pi.events.on(HANDOFF_SESSION_REPLACED_CHANNEL, () => resetAdvisorState());
 
-	pi.on("session_shutdown", () => teardown());
+	pi.on("session_shutdown", (_event, ctx) => {
+		// Capture final session file path before teardown clears state.
+		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE) {
+			try {
+				const sf = (ctx as any).sessionManager?.getSessionFile?.();
+				if (sf) _traceFile = resolveTraceFileFromSession(sf);
+			} catch {}
+		}
+		teardown();
+	});
 
 	// ---- advisory card rendering ----
 	pi.registerMessageRenderer<{ notes: AdvisorNote[] }>(ADVISORY_TYPE, (message, _options, theme) => {
@@ -1191,7 +1374,7 @@ export default function (pi: ExtensionAPI) {
 
 	// ---- /advisor command ----
 	pi.registerCommand("advisor", {
-		description: "Toggle/inspect the advisor (a second model that reviews each turn). Usage: /advisor [on|off|status]",
+		description: "Toggle/inspect the advisor (a second model that reviews each turn). Usage: /advisor [on|off|status|log]",
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
 
@@ -1244,7 +1427,422 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			ctx.ui.notify("usage: /advisor [on|off|status]", "warning");
+			if (arg === "log") {
+				if (!ctx.hasUI) {
+					ctx.ui.notify("advisor log requires interactive mode", "warning");
+					return;
+				}
+				const logFile = TRACE_FILE_OVERRIDE ?? _traceFile;
+				if (!logFile) {
+					ctx.ui.notify("no trace file for this session (start pi with ADVISOR_TRACE=1 to enable tracing)", "warning");
+					return;
+				}
+				if (!fs.existsSync(logFile)) {
+					ctx.ui.notify(`no trace yet — file will appear at: ${logFile}`, "info");
+					return;
+				}
+				await showAdvisorLog(logFile, ctx);
+				return;
+			}
+
+			ctx.ui.notify("usage: /advisor [on|off|status|log]", "warning");
 		},
 	});
+}
+
+// ===========================================================================
+// Advisor log overlay — /advisor log
+// Shows the JSONL trace for the current session in a scrollable TUI overlay.
+// ===========================================================================
+
+const LOG_VISIBLE_ROWS = 20;
+const LOG_OVERLAY_WIDTH_PCT = "92%";
+const LOG_OVERLAY_MIN_WIDTH = 60;
+
+/** Slice a string so its visible width ≤ maxWidth. Handles wide Unicode and ANSI escapes. */
+function sliceByVisibleWidth(str: string, maxWidth: number): string {
+	// Strip ANSI for width measurement (they take 0 visible columns)
+	const stripped = str.replace(/\x1b\[[0-9;]*m/g, "");
+	if (visibleWidth(stripped) <= maxWidth) return str;
+	// Walk character by character (not code unit) to find the cut point
+	const chars = [...str];
+	let visible = 0;
+	let cut = 0;
+	for (let i = 0; i < chars.length; i++) {
+		const ch = chars[i];
+		// Skip ANSI escape sequences (they span multiple chars)
+		if (ch === "\x1b") {
+			// Collect the full escape sequence
+			let seq = ch;
+			while (i + 1 < chars.length && !chars[i + 1].match(/[a-zA-Z]/)) {
+				seq += chars[++i];
+			}
+			if (i + 1 < chars.length) seq += chars[++i];
+			cut += seq.length;
+			continue;
+		}
+		const w = visibleWidth(ch);
+		if (visible + w > maxWidth) break;
+		visible += w;
+		cut += ch.length;
+	}
+	return str.slice(0, cut);
+}
+
+/** Word-wrap text into lines not exceeding maxWidth (visible columns). */
+function wrapLines(text: string, maxWidth: number): string[] {
+	if (!text) return [""];
+	// Guard: if maxWidth is too narrow to fit anything, return text as single lines
+	if (maxWidth <= 0) return text.split("\n");
+	const lines: string[] = [];
+	for (const paragraph of text.split("\n")) {
+		if (paragraph.length === 0) { lines.push(""); continue; }
+		let remaining = paragraph;
+		while (visibleWidth(remaining.replace(/\x1b\[[0-9;]*m/g, "")) > maxWidth) {
+			const candidate = sliceByVisibleWidth(remaining, maxWidth);
+			const spaceIdx = candidate.lastIndexOf(" ");
+			let cut = spaceIdx > maxWidth / 2 ? spaceIdx : candidate.length;
+			// Safety: if cut is 0 (e.g. first glyph wider than maxWidth), force at least one code point
+			if (cut === 0) cut = [...remaining][0]?.length ?? 1;
+			lines.push(remaining.slice(0, cut).trimEnd());
+			remaining = remaining.slice(cut).trimStart();
+		}
+		if (remaining.length > 0) lines.push(remaining);
+	}
+	return lines.length ? lines : [""];
+}
+
+function dim(t: string): string { return `\x1b[2m${t}\x1b[22m`; }
+function bold(t: string): string { return `\x1b[1m${t}\x1b[22m`; }
+function cyan(t: string): string { return `\x1b[36m${t}\x1b[39m`; }
+function yellow(t: string): string { return `\x1b[33m${t}\x1b[39m`; }
+function red(t: string): string { return `\x1b[31m${t}\x1b[39m`; }
+function magenta(t: string): string { return `\x1b[35m${t}\x1b[39m`; }
+function green(t: string): string { return `\x1b[32m${t}\x1b[39m`; }
+
+function makeLogRow(innerW: number): (c: string) => string {
+	return (c) => `${dim("│")}${truncateToWidth(` ${c}`, innerW, "…", true)}${dim("│")}`;
+}
+function makeLogEmpty(innerW: number): () => string {
+	return () => `${dim("│")}${" ".repeat(innerW)}${dim("│")}`;
+}
+function makeLogDivider(innerW: number): () => string {
+	return () => dim(`├${"─".repeat(innerW)}┤`);
+}
+function makeLogCenter(innerW: number): (c: string) => string {
+	return (c) => {
+		const p = Math.max(0, innerW - visibleWidth(c));
+		return `${dim("│")}${" ".repeat(Math.floor(p / 2))}${c}${" ".repeat(p - Math.floor(p / 2))}${dim("│")}`;
+	};
+}
+
+/** Format a raw trace event for display. Returns one or more lines. */
+function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[] {
+	const ts = typeof ev.ts === "string" ? ev.ts.slice(11, 19) : "??"; // HH:MM:SS
+	const seq = typeof ev.seq === "number" ? String(ev.seq).padStart(4, " ") : "   ?";
+	const type = typeof ev.type === "string" ? ev.type : "?";
+	const prefix = dim(`${seq} ${ts}`);
+
+	switch (type) {
+		case "review": {
+			const outcome = ev.outcome as string;
+			const color = outcome === "ok" ? green : outcome === "stale" ? dim : red;
+			const u = ev.usage as Record<string, unknown> | undefined;
+			const cost = u?.cost !== undefined ? ` $${(u.cost as number).toFixed(4)}` : "";
+			const ctx = u?.ctxPct !== null && u?.ctxPct !== undefined ? ` ctx${u.ctxPct}%` : "";
+			return [`${prefix} ${color(bold(`[review:${outcome}]`))} turns=${ev.turnsInBatch} held${ev.heldBefore}→${ev.heldAfter}${cost}${ctx}`];
+		}
+		case "advise": {
+			const sev = (ev.severity as string) ?? "nit";
+			const color = sev === "blocker" ? red : sev === "concern" ? yellow : cyan;
+			const flag = ev.deduped ? dim(" [deduped]") : ev.held ? dim(" [→hold]") : "";
+			const note = (ev.note as string) ?? "";
+			const notePrefix = `${dim("  ".repeat(10))} ${dim("note:")} `;
+			const noteWidth = innerW - visibleWidth(` ${notePrefix}`);
+			const wrapped = wrapLines(note, noteWidth);
+			const result = [`${prefix} ${color(bold(`[advise:${sev}]`))}${flag}`];
+			for (const line of wrapped) result.push(`${notePrefix}${line}`);
+			return result;
+		}
+		case "deliver": {
+			const sev = (ev.severity as string) ?? "nit";
+			const color = sev === "blocker" ? red : sev === "concern" ? yellow : cyan;
+			const channel = ev.channel as string;
+			const dropped = ev.droppedReason ? dim(` [dropped:${ev.droppedReason}]`) : "";
+			const note = (ev.note as string) ?? "";
+			const notePrefix = `${dim("  ".repeat(10))} ${dim("note:")} `;
+			const noteWidth = innerW - visibleWidth(` ${notePrefix}`);
+			const wrapped = wrapLines(note, noteWidth);
+			const result = [`${prefix} ${color(bold(`[deliver:${sev}]`))} ${channel}${dropped}`];
+			for (const line of wrapped) result.push(`${notePrefix}${line}`);
+			return result;
+		}
+		case "hold": {
+			const sev = (ev.severity as string) ?? "nit";
+			const color = sev === "blocker" ? red : yellow;
+			const esc = ev.escalated ? " (escalated)" : "";
+			const note = (ev.note as string) ?? "";
+			const notePrefix = `${dim("  ".repeat(10))} ${dim("note:")} `;
+			const noteWidth = innerW - visibleWidth(` ${notePrefix}`);
+			const wrapped = wrapLines(note, noteWidth);
+			const result = [`${prefix} ${color(bold(`[hold:${sev}]`))}${dim(esc)}`];
+			for (const line of wrapped) result.push(`${notePrefix}${line}`);
+			return result;
+		}
+		case "block": {
+			const result = ev.result as string;
+			const color = result === "settled" ? green : result === "timeout" ? yellow : dim;
+			const term = ev.terminal ? " terminal" : "";
+			return [`${prefix} ${color(bold(`[block:${result}]`))}${term} delivered=${ev.deliveredCount}`];
+		}
+		case "compact": {
+			const trigger = ev.trigger as string;
+			return [`${prefix} ${magenta(bold(`[compact:${trigger}]`))} ctx${ev.ctxPctBefore}% >= ${ev.threshold}%`];
+		}
+		case "session": {
+			const event = ev.event as string;
+			return [`${prefix} ${bold(`[session:${event}]`)} ${dim(ev.model as string ?? "")} ${dim(ev.cwd as string ?? "")}`];
+		}
+		default:
+			return [`${prefix} ${dim(`[${type}]`)} ${dim(JSON.stringify(ev))}`];
+	}
+}
+
+/** Parse and flatten the JSONL trace file into display lines. Also returns raw events for detail view. */
+function loadTraceData(logFile: string, innerW: number): { lines: string[]; events: Record<string, unknown>[] } {
+	let raw: string;
+	try { raw = fs.readFileSync(logFile, "utf8"); } catch { return { lines: [dim("(cannot read trace file)")], events: [] }; }
+	const lines: string[] = [];
+	const events: Record<string, unknown>[] = [];
+	for (const line of raw.trim().split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const ev = JSON.parse(line) as Record<string, unknown>;
+			events.push(ev);
+			lines.push(...formatTraceEvent(ev, innerW));
+		} catch {
+			events.push({});
+			lines.push(dim(`(unparseable: ${line.slice(0, 60)})`));
+		}
+	}
+	if (!lines.length) { lines.push(dim("(no events yet)")); }
+	return { lines, events };
+}
+
+/** Map each display line to its parent event index. */
+function buildLineToEvent(events: Record<string, unknown>[], innerW: number): number[] {
+	const map: number[] = [];
+	for (let i = 0; i < events.length; i++) {
+		const count = formatTraceEvent(events[i], innerW).length;
+		for (let j = 0; j < count; j++) map.push(i);
+	}
+	return map;
+}
+
+class AdvisorLogOverlay {
+	private lines: string[] = [];
+	private events: Record<string, unknown>[] = [];
+	private lineToEvent: number[] = [];
+	private scrollOffset = 0;
+	private cursorIndex = 0; // 0-based within visible rows
+	private maxScroll = 0;
+	private cachedWidth?: number;
+	private cachedRender?: string[];
+
+	// Detail view state
+	private detailActive = false;
+	private detailResponse = "";
+	private detailType = "";
+	private detailScroll = 0;
+	private detailLines: string[] = [];
+
+	constructor(private readonly logFile: string, private readonly done: () => void) {}
+
+	isDetailActive(): boolean { return this.detailActive; }
+
+	handleInput(data: string): void {
+		if (this.detailActive) return; // detail overlay handles its own input
+		if (matchesKey(data, "escape")) { this.done(); return; }
+		if (data === "\r" || data === "\n") {
+			this.openDetail();
+			return;
+		}
+		const prevScroll = this.scrollOffset;
+		const prevCursor = this.cursorIndex;
+		if (matchesKey(data, "up") || matchesKey(data, "k")) {
+			if (this.cursorIndex > 0) { this.cursorIndex--; }
+			else { this.scrollOffset = Math.max(0, this.scrollOffset - 1); }
+		} else if (matchesKey(data, "down") || matchesKey(data, "j")) {
+			const maxCursor = Math.min(LOG_VISIBLE_ROWS - 1, this.lines.length - this.scrollOffset - 1);
+			if (this.cursorIndex < maxCursor) { this.cursorIndex++; }
+			else { this.scrollOffset = Math.min(this.maxScroll, this.scrollOffset + 1); }
+		} else if (matchesKey(data, "pageup")) {
+			this.scrollOffset = Math.max(0, this.scrollOffset - LOG_VISIBLE_ROWS);
+			this.cursorIndex = 0;
+		} else if (matchesKey(data, "pagedown")) {
+			this.scrollOffset = Math.min(this.maxScroll, this.scrollOffset + LOG_VISIBLE_ROWS);
+			this.cursorIndex = 0;
+		} else if (matchesKey(data, "home")) { this.scrollOffset = 0; this.cursorIndex = 0; }
+		else if (matchesKey(data, "end")) { this.scrollOffset = this.maxScroll; this.cursorIndex = Math.min(LOG_VISIBLE_ROWS - 1, this.lines.length - this.scrollOffset - 1); }
+		else if (data === "r" || data === "R") { this.cachedWidth = undefined; this.cachedRender = undefined; } // refresh
+		if (this.scrollOffset !== prevScroll || this.cursorIndex !== prevCursor) { this.cachedWidth = undefined; this.cachedRender = undefined; }
+	}
+
+	private openDetail(): void {
+		const lineIdx = this.scrollOffset + this.cursorIndex;
+		if (lineIdx >= this.lines.length) return;
+		const evIdx = this.lineToEvent[lineIdx];
+		if (evIdx === undefined || evIdx >= this.events.length) return;
+		const ev = this.events[evIdx];
+		const response = typeof ev.response === "string" ? ev.response : null;
+		this.detailResponse = response ?? JSON.stringify(ev, null, 2);
+		this.detailType = `${ev.type ?? "?"} #${ev.seq ?? "?"}${response ? "" : " (raw)"}`;
+		this.detailScroll = 0;
+		this.detailActive = true;
+		this.cachedWidth = undefined;
+		this.cachedRender = undefined;
+	}
+
+	private closeDetail(): void {
+		this.detailActive = false;
+		this.detailResponse = "";
+		this.detailType = "";
+		this.detailScroll = 0;
+		this.detailLines = [];
+		this.cachedWidth = undefined;
+		this.cachedRender = undefined;
+	}
+
+	handleDetailInput(data: string): void {
+		if (matchesKey(data, "escape")) { this.closeDetail(); return; }
+		const maxS = Math.max(0, this.detailLines.length - LOG_VISIBLE_ROWS);
+		if (matchesKey(data, "up") || matchesKey(data, "k")) this.detailScroll = Math.max(0, this.detailScroll - 1);
+		else if (matchesKey(data, "down") || matchesKey(data, "j")) this.detailScroll = Math.min(maxS, this.detailScroll + 1);
+		else if (matchesKey(data, "pageup")) this.detailScroll = Math.max(0, this.detailScroll - LOG_VISIBLE_ROWS);
+		else if (matchesKey(data, "pagedown")) this.detailScroll = Math.min(maxS, this.detailScroll + LOG_VISIBLE_ROWS);
+		else if (matchesKey(data, "home")) this.detailScroll = 0;
+		else if (matchesKey(data, "end")) this.detailScroll = maxS;
+		this.cachedWidth = undefined;
+		this.cachedRender = undefined;
+	}
+
+	invalidate(): void { this.cachedWidth = undefined; this.cachedRender = undefined; }
+
+	render(width: number): string[] {
+		if (this.cachedRender && this.cachedWidth === width) return this.cachedRender;
+		if (this.detailActive) return this.renderDetail(width);
+		return this.renderList(width);
+	}
+
+	private renderList(width: number): string[] {
+		const w = width;
+		const innerW = w - 2;
+		const row = makeLogRow(innerW);
+		const emptyRow = makeLogEmpty(innerW);
+		const divider = makeLogDivider(innerW);
+		const center = makeLogCenter(innerW);
+
+		// (Re-)load trace data at each render (handles live updates during session)
+		const data = loadTraceData(this.logFile, innerW);
+		this.lines = data.lines;
+		this.events = data.events;
+		this.lineToEvent = buildLineToEvent(this.events, innerW);
+		this.maxScroll = Math.max(0, this.lines.length - LOG_VISIBLE_ROWS);
+		if (this.scrollOffset > this.maxScroll) this.scrollOffset = this.maxScroll;
+		if (this.cursorIndex >= Math.min(LOG_VISIBLE_ROWS, this.lines.length - this.scrollOffset)) {
+			this.cursorIndex = Math.max(0, Math.min(LOG_VISIBLE_ROWS - 1, this.lines.length - this.scrollOffset - 1));
+		}
+
+		const visible = this.lines.slice(this.scrollOffset, this.scrollOffset + LOG_VISIBLE_ROWS);
+		while (visible.length < LOG_VISIBLE_ROWS) visible.push("");
+
+		const result: string[] = [];
+		const title = ` Advisor Trace (${this.events.length} events) `;
+		const bl = innerW - visibleWidth(title);
+		result.push(dim(`╭${"─".repeat(Math.floor(bl / 2))}${title}${"─".repeat(bl - Math.floor(bl / 2))}╮`));
+		result.push(emptyRow());
+		result.push(row(dim(this.logFile)));
+		result.push(emptyRow());
+		result.push(divider());
+		for (let i = 0; i < visible.length; i++) {
+			const isFocused = i === this.cursorIndex && visible[i].length > 0;
+			const line = isFocused ? `${bold("▶")} ${visible[i]}` : `  ${visible[i]}`;
+			result.push(row(line));
+		}
+		result.push(divider());
+		result.push(row(dim(`${this.scrollOffset + 1}–${Math.min(this.scrollOffset + LOG_VISIBLE_ROWS, this.lines.length)}/${this.lines.length} lines`)));
+		result.push(emptyRow());
+		result.push(center(dim("↑↓/jk move  Enter detail  PgUp/PgDn  Home/End  r refresh  Esc close")));
+		result.push(dim(`╰${"─".repeat(innerW)}╯`));
+
+		this.cachedRender = result;
+		this.cachedWidth = width;
+		return result;
+	}
+
+	private renderDetail(width: number): string[] {
+		const w = width;
+		const innerW = w - 2;
+		const row = makeLogRow(innerW);
+		const emptyRow = makeLogEmpty(innerW);
+		const divider = makeLogDivider(innerW);
+		const center = makeLogCenter(innerW);
+
+		// Word-wrap the response into lines
+		const wrapWidth = innerW - 2;
+		const rawLines = this.detailResponse.split("\n");
+		const wrapped: string[] = [];
+		for (const raw of rawLines) {
+			if (raw.length === 0) { wrapped.push(""); continue; }
+			let remaining = raw;
+			while (remaining.length > wrapWidth) {
+				wrapped.push(remaining.slice(0, wrapWidth));
+				remaining = remaining.slice(wrapWidth);
+			}
+			wrapped.push(remaining);
+		}
+		this.detailLines = wrapped;
+
+		const maxS = Math.max(0, wrapped.length - LOG_VISIBLE_ROWS);
+		if (this.detailScroll > maxS) this.detailScroll = maxS;
+		const visible = wrapped.slice(this.detailScroll, this.detailScroll + LOG_VISIBLE_ROWS);
+		while (visible.length < LOG_VISIBLE_ROWS) visible.push("");
+
+		const result: string[] = [];
+		const title = ` Response: ${this.detailType} `;
+		const bl = innerW - visibleWidth(title);
+		result.push(dim(`╭${"─".repeat(Math.floor(bl / 2))}${title}${"─".repeat(bl - Math.floor(bl / 2))}╮`));
+		result.push(emptyRow());
+		for (const line of visible) result.push(row(` ${line}`));
+		result.push(divider());
+		result.push(row(dim(`${this.detailScroll + 1}–${Math.min(this.detailScroll + LOG_VISIBLE_ROWS, wrapped.length)}/${wrapped.length} lines`)));
+		result.push(emptyRow());
+		result.push(center(dim("↑↓/jk scroll  PgUp/PgDn  Home/End  Esc back")));
+		result.push(dim(`╰${"─".repeat(innerW)}╯`));
+
+		this.cachedRender = result;
+		this.cachedWidth = width;
+		return result;
+	}
+}
+
+async function showAdvisorLog(logFile: string, ctx: { ui: any }): Promise<void> {
+	await (ctx.ui as any).custom<void>(
+		(tui: TUI, _theme: unknown, _kb: unknown, done: () => void) => {
+			const overlay = new AdvisorLogOverlay(logFile, done);
+			return {
+				render: (w: number) => overlay.render(w),
+				invalidate: () => overlay.invalidate(),
+				handleInput: (data: string) => {
+					if (overlay.isDetailActive()) {
+						overlay.handleDetailInput(data);
+					} else {
+						overlay.handleInput(data);
+					}
+					tui.requestRender();
+				},
+			};
+		},
+		{ overlay: true, overlayOptions: { anchor: "center", width: LOG_OVERLAY_WIDTH_PCT, minWidth: LOG_OVERLAY_MIN_WIDTH } },
+	);
 }

@@ -448,6 +448,7 @@ test("runTurnBlock: terminal timeout → delivers held best-effort (current, not
 	assert.deepEqual(delivered, [{ note: "x", severity: "concern" }]);
 });
 
+// @lat: [[lat#pi-omplike-advisor#Catch-up Block]]
 test("runTurnBlock: passes { terminal } through to deliverHeld (settled + timeout paths)", async () => {
 	// The flag drives whether deliverHeld appends the self-contained-final-answer
 	// guidance, so it must be wired through both delivery sites.

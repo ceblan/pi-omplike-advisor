@@ -10,8 +10,7 @@ The core extension file is [[extensions/advisor.ts]]. It exports a default facto
 
 State persisted to `~/.pi/agent/.advisor-state.json` — a global file shared across all sessions. Enabled by default; disabled with `/advisor off`.
 
-- [[extensions/advisor.ts#loadEnabled]] — reads the JSON file; returns `true` if absent.
-- [[extensions/advisor.ts#saveEnabled]] — writes `{ enabled }` to the file.
+[[extensions/advisor.ts#loadEnabled]] reads the JSON file; returns `true` if absent. [[extensions/advisor.ts#saveEnabled]] writes `{ enabled }` to the file.
 
 ## Delivery Model
 
@@ -20,25 +19,32 @@ Advice is emitted at three severities with different delivery semantics.
 - **nit** — delivered immediately via `steer` + `triggerTurn`, tagged as raised about an earlier step.
 - **concern / blocker** — always held on first emission, never steered immediately. Reconfirmed on the next review; survivors delivered by the catch-up block.
 
+When advice is delivered on a terminal (stop) turn, steering it back wakes the agent for a follow-up turn. [[extensions/advisor.ts#formatAdvisoryContent]] appends `finalAnswer` guidance telling the agent to respond with a fresh, self-contained final answer rather than a terse follow-up. The extension tracks `currentTurnTerminal` each `turn_end`, applying it to both the nit path (`deliverAdvice`) and the held-survivor path (`deliverHeld`).
+
+### Terminal-flag race fix
+
+Fixed a race where late nit callbacks read stale `currentTurnTerminal` because the flag was set after an async gap. The fix moves the assignment before the await and clears it on new user turns.
+
 ## AdviseTool
 
 The `advise` tool lives only on the advisor agent. Dedupes by normalized note text and severity rank.
 
-- [[extensions/advisor.ts#AdviseTool]] — class with `execute()` method.
+[[extensions/advisor.ts#AdviseTool]] — class with `execute()` method.
 - Accepts optional `onTrace` callback for tracing `advise` events (deduped, held, delivered).
 
 ## AdvisorRuntime
 
 Drives the advisor agent off primary turn deltas, serialized via `#busy`. Self-compacts when context fills.
 
-- [[extensions/advisor.ts#AdvisorRuntime]] — class.
+[[extensions/advisor.ts#AdvisorRuntime]] — class.
 - Accepts optional `onTrace` callback for tracing `review`, `hold`, and `compact` events.
 
 ## Catch-up Block
 
 `runTurnBlock()` stalls the primary's next step while the advisor catches up. Accepts optional `trace` callback for `block` events.
 
-- [[extensions/advisor.ts#runTurnBlock]] — exported function, testable in isolation.
+[[extensions/advisor.ts#runTurnBlock]] — exported function, testable in isolation.
+- Passes `terminal` flag through to `deliverHeld` on both the settled and timeout (best-effort) paths, enabling `finalAnswer` guidance when waking a stopped agent.
 
 ## Tracing with ADVISOR_TRACE
 
@@ -134,3 +140,9 @@ All env vars are read once at module load. Trace can also be configured via `mod
 | `ADVISOR_TRACE` | off | Enable per-session JSONL tracing |
 | `ADVISOR_TRACE_FILE` | — | Override trace file path |
 | `ADVISOR_TRACE_LEVEL` | 1 | Reserved; 2 = extended fields |
+
+## Tracker
+
+Metadata files managed by automation. See [[last-commit]] for the last reviewed commit.
+
+- [[last-commit]] — commit coverage tracking managed by the documentator.

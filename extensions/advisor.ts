@@ -126,6 +126,7 @@ export interface TurnBlockRuntime {
  *   last chance before control returns to the user).
  * - On abort (user hit Escape): bail, keep held notes + streak.
  */
+// @lat: [[lat#pi-omplike-advisor#Catch-up Block]]
 export async function runTurnBlock(opts: {
 	terminal: boolean;
 	runtime: TurnBlockRuntime;
@@ -276,6 +277,7 @@ const escapeXml = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, 
  * than a terse follow-up — so the user reads one complete answer, not a
  * back-and-forth thread it has to stitch together.
  */
+// @lat: [[lat#pi-omplike-advisor#Delivery Model]]
 export function formatAdvisoryContent(notes: readonly AdvisorNote[], opts?: { stale?: boolean; finalAnswer?: boolean }): string {
 	const context = opts?.stale ? ` context="raised about an earlier step"` : "";
 	const body = notes
@@ -845,6 +847,7 @@ let _traceModel: string | undefined; // set when runtime is built
  * Env vars (ADVISOR_TRACE / ADVISOR_TRACE_FILE) always take precedence.
  * Called once per session_start / ensureRuntime with the current cwd.
  */
+// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Infrastructure]]
 function loadAdvisorTraceConfig(cwd: string): void {
 	// Env vars already set at module load — if they're present, don't override.
 	const envTrace = !!(process.env.ADVISOR_TRACE || process.env.ADVISOR_TRACE_FILE);
@@ -866,6 +869,7 @@ function loadAdvisorTraceConfig(cwd: string): void {
 }
 
 /** Synchronous variant of loadModeSpec for trace config (no async needed). */
+// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Infrastructure]]
 function loadModeSpecSync(cwd: string, modeName: string): Record<string, unknown> | undefined {
 	const expandUser = (p: string) => {
 		if (p === "~") return os.homedir();
@@ -889,12 +893,14 @@ function loadModeSpecSync(cwd: string, modeName: string): Record<string, unknown
 }
 
 /** Resolve the trace file path from the current session JSONL path. */
+// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Infrastructure]]
 function resolveTraceFileFromSession(sessionFile: string): string {
 	// Co-locate: <session>.jsonl → <session>.advisor-trace.jsonl
 	return sessionFile.replace(/\.jsonl$/, ".advisor-trace.jsonl");
 }
 
 /** Extract readable text from an AssistantMessage for trace storage. Omits thinking (internal reasoning, can be huge). */
+// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Event Types]]
 function extractResponseText(msg: AssistantMessage): string {
 	const parts: string[] = [];
 	for (const block of msg.content) {
@@ -915,6 +921,7 @@ function extractResponseText(msg: AssistantMessage): string {
  * Append one JSONL trace event. Best-effort: never throws into the hot path.
  * No-op when tracing is disabled or no trace file is resolved yet.
  */
+// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Infrastructure]]
 function trace(payload: Record<string, unknown>): void {
 	if (!TRACE_ENABLED) return;
 	const filePath = TRACE_FILE_OVERRIDE ?? _traceFile;
@@ -1191,6 +1198,7 @@ export default function (pi: ExtensionAPI) {
 	// clear its context so the next delta replays fresh. Used by both the
 	// session_start handler and the handoff session-replaced signal so the two
 	// paths can't drift.
+	// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE]]
 	function resetAdvisorState(ctx?: { sessionManager?: { getSessionFile?: () => string | undefined } }): void {
 		// Update the trace file path if the session has changed (fork, resume, new).
 		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE && ctx) {
@@ -1460,6 +1468,7 @@ const LOG_OVERLAY_WIDTH_PCT = "92%";
 const LOG_OVERLAY_MIN_WIDTH = 60;
 
 /** Slice a string so its visible width ≤ maxWidth. Handles wide Unicode and ANSI escapes. */
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 function sliceByVisibleWidth(str: string, maxWidth: number): string {
 	// Strip ANSI for width measurement (they take 0 visible columns)
 	const stripped = str.replace(/\x1b\[[0-9;]*m/g, "");
@@ -1490,6 +1499,7 @@ function sliceByVisibleWidth(str: string, maxWidth: number): string {
 }
 
 /** Word-wrap text into lines not exceeding maxWidth (visible columns). */
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 function wrapLines(text: string, maxWidth: number): string[] {
 	if (!text) return [""];
 	// Guard: if maxWidth is too narrow to fit anything, return text as single lines
@@ -1537,6 +1547,7 @@ function makeLogCenter(innerW: number): (c: string) => string {
 }
 
 /** Format a raw trace event for display. Returns one or more lines. */
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[] {
 	const ts = typeof ev.ts === "string" ? ev.ts.slice(11, 19) : "??"; // HH:MM:SS
 	const seq = typeof ev.seq === "number" ? String(ev.seq).padStart(4, " ") : "   ?";
@@ -1609,6 +1620,7 @@ function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[]
 }
 
 /** Parse and flatten the JSONL trace file into display lines. Also returns raw events for detail view. */
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 function loadTraceData(logFile: string, innerW: number): { lines: string[]; events: Record<string, unknown>[] } {
 	let raw: string;
 	try { raw = fs.readFileSync(logFile, "utf8"); } catch { return { lines: [dim("(cannot read trace file)")], events: [] }; }
@@ -1630,6 +1642,7 @@ function loadTraceData(logFile: string, innerW: number): { lines: string[]; even
 }
 
 /** Map each display line to its parent event index. */
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 function buildLineToEvent(events: Record<string, unknown>[], innerW: number): number[] {
 	const map: number[] = [];
 	for (let i = 0; i < events.length; i++) {
@@ -1639,6 +1652,7 @@ function buildLineToEvent(events: Record<string, unknown>[], innerW: number): nu
 	return map;
 }
 
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 class AdvisorLogOverlay {
 	private lines: string[] = [];
 	private events: Record<string, unknown>[] = [];
@@ -1826,6 +1840,7 @@ class AdvisorLogOverlay {
 	}
 }
 
+// @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 async function showAdvisorLog(logFile: string, ctx: { ui: any }): Promise<void> {
 	await (ctx.ui as any).custom<void>(
 		(tui: TUI, _theme: unknown, _kb: unknown, done: () => void) => {

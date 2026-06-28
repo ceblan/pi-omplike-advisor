@@ -831,9 +831,9 @@ const BLOCK_BASE_MS = 15_000;
 //   1. ADVISOR_TRACE=1 / ADVISOR_TRACE_FILE=/abs/path  (env var)
 //   2. modes.json → modes.advisor.trace / modes.advisor.traceFile  (file)
 //
-// The trace file is co-located with the session JSONL:
-//   ~/.pi/agent/sessions/<project>/<session>.advisor-trace.jsonl
-// This lets the session-browser detect trace existence via existsSync(traceFile).
+// Trace files live under ~/.pi/agent/advisor/, mirroring the sessions directory
+// structure so they never collide with pi's session discovery:
+//   ~/.pi/agent/advisor/<project>/<session>.advisor-trace.jsonl
 // ===========================================================================
 
 let TRACE_ENABLED = !!(process.env.ADVISOR_TRACE || process.env.ADVISOR_TRACE_FILE);
@@ -892,11 +892,30 @@ function loadModeSpecSync(cwd: string, modeName: string): Record<string, unknown
 	return undefined;
 }
 
-/** Resolve the trace file path from the current session JSONL path. */
+/** Resolve the trace file path from the current session JSONL path.
+ * Places trace files under ~/.pi/agent/advisor/ mirroring the sessions
+ * directory structure, so they never collide with pi's session discovery. */
 // @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Infrastructure]]
 function resolveTraceFileFromSession(sessionFile: string): string {
-	// Co-locate: <session>.jsonl → <session>.advisor-trace.jsonl
-	return sessionFile.replace(/\.jsonl$/, ".advisor-trace.jsonl");
+	// Derive agent dir the same way pi-core does.
+	const expandUser = (p: string) => {
+		if (p === "~") return os.homedir();
+		if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+		return p;
+	};
+	const agentDir = process.env.PI_CODING_AGENT_DIR
+		? expandUser(process.env.PI_CODING_AGENT_DIR)
+		: path.join(os.homedir(), ".pi", "agent");
+
+	// sessionFile: <agentDir>/sessions/<project>/<session>.jsonl
+	// traceFile:   <agentDir>/advisor/<project>/<session>.advisor-trace.jsonl
+	const sessionsDir = path.join(agentDir, "sessions");
+	const rel = path.relative(sessionsDir, sessionFile);
+	if (rel.startsWith("..") || path.isAbsolute(rel)) {
+		// sessionFile is outside sessions dir — fall back to co-location
+		return sessionFile.replace(/\.jsonl$/, ".advisor-trace.jsonl");
+	}
+	return path.join(agentDir, "advisor", rel.replace(/\.jsonl$/, ".advisor-trace.jsonl"));
 }
 
 /** Extract readable text from an AssistantMessage for trace storage. Omits thinking (internal reasoning, can be huge). */
@@ -927,6 +946,9 @@ function trace(payload: Record<string, unknown>): void {
 	const filePath = TRACE_FILE_OVERRIDE ?? _traceFile;
 	if (!filePath) return;
 	try {
+		// Ensure the advisor trace directory exists.
+		const dir = path.dirname(filePath);
+		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 		const line = JSON.stringify({
 			ts: new Date().toISOString(),
 			seq: _traceSeq++,
@@ -1546,13 +1568,30 @@ function makeLogCenter(innerW: number): (c: string) => string {
 	};
 }
 
-/** Format a raw trace event for display. Returns one or more lines. */
+/** Format a raw trace event for display. Returns one or more lines.
+ * innerW is the content width: total border width minus cursor prefix
+ * ("  " / "▶ ", 2 chars) and row's leading space (1 char). */
 // @lat: [[lat#pi-omplike-advisor#/advisor log Command]]
 function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[] {
 	const ts = typeof ev.ts === "string" ? ev.ts.slice(11, 19) : "??"; // HH:MM:SS
 	const seq = typeof ev.seq === "number" ? String(ev.seq).padStart(4, " ") : "   ?";
 	const type = typeof ev.type === "string" ? ev.type : "?";
 	const prefix = dim(`${seq} ${ts}`);
+
+	// Shared helper: format a note with "note:" label only on the first line.
+	function formatNote(note: string): string[] {
+		if (!note) return [];
+		// noteLabel: "                    note: " = 27 visible chars
+		const noteLabel = `${dim("  ".repeat(10))} ${dim("note:")} `;
+		// contIndent: same visible width, spaces where "note:" was
+		const contIndent = `${dim("  ".repeat(10))} ${dim("     ")} `;
+		const noteWidth = Math.max(1, innerW - visibleWidth(noteLabel));
+		const wrapped = wrapLines(note, noteWidth);
+		if (!wrapped.length) return [];
+		const result = [`${noteLabel}${wrapped[0]}`];
+		for (let i = 1; i < wrapped.length; i++) result.push(`${contIndent}${wrapped[i]}`);
+		return result;
+	}
 
 	switch (type) {
 		case "review": {
@@ -1568,11 +1607,8 @@ function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[]
 			const color = sev === "blocker" ? red : sev === "concern" ? yellow : cyan;
 			const flag = ev.deduped ? dim(" [deduped]") : ev.held ? dim(" [→hold]") : "";
 			const note = (ev.note as string) ?? "";
-			const notePrefix = `${dim("  ".repeat(10))} ${dim("note:")} `;
-			const noteWidth = innerW - visibleWidth(` ${notePrefix}`);
-			const wrapped = wrapLines(note, noteWidth);
 			const result = [`${prefix} ${color(bold(`[advise:${sev}]`))}${flag}`];
-			for (const line of wrapped) result.push(`${notePrefix}${line}`);
+			result.push(...formatNote(note));
 			return result;
 		}
 		case "deliver": {
@@ -1581,11 +1617,8 @@ function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[]
 			const channel = ev.channel as string;
 			const dropped = ev.droppedReason ? dim(` [dropped:${ev.droppedReason}]`) : "";
 			const note = (ev.note as string) ?? "";
-			const notePrefix = `${dim("  ".repeat(10))} ${dim("note:")} `;
-			const noteWidth = innerW - visibleWidth(` ${notePrefix}`);
-			const wrapped = wrapLines(note, noteWidth);
 			const result = [`${prefix} ${color(bold(`[deliver:${sev}]`))} ${channel}${dropped}`];
-			for (const line of wrapped) result.push(`${notePrefix}${line}`);
+			result.push(...formatNote(note));
 			return result;
 		}
 		case "hold": {
@@ -1593,11 +1626,8 @@ function formatTraceEvent(ev: Record<string, unknown>, innerW: number): string[]
 			const color = sev === "blocker" ? red : yellow;
 			const esc = ev.escalated ? " (escalated)" : "";
 			const note = (ev.note as string) ?? "";
-			const notePrefix = `${dim("  ".repeat(10))} ${dim("note:")} `;
-			const noteWidth = innerW - visibleWidth(` ${notePrefix}`);
-			const wrapped = wrapLines(note, noteWidth);
 			const result = [`${prefix} ${color(bold(`[hold:${sev}]`))}${dim(esc)}`];
-			for (const line of wrapped) result.push(`${notePrefix}${line}`);
+			result.push(...formatNote(note));
 			return result;
 		}
 		case "block": {
@@ -1684,12 +1714,9 @@ class AdvisorLogOverlay {
 		const prevScroll = this.scrollOffset;
 		const prevCursor = this.cursorIndex;
 		if (matchesKey(data, "up") || matchesKey(data, "k")) {
-			if (this.cursorIndex > 0) { this.cursorIndex--; }
-			else { this.scrollOffset = Math.max(0, this.scrollOffset - 1); }
+			this.jumpToPrevEvent();
 		} else if (matchesKey(data, "down") || matchesKey(data, "j")) {
-			const maxCursor = Math.min(LOG_VISIBLE_ROWS - 1, this.lines.length - this.scrollOffset - 1);
-			if (this.cursorIndex < maxCursor) { this.cursorIndex++; }
-			else { this.scrollOffset = Math.min(this.maxScroll, this.scrollOffset + 1); }
+			this.jumpToNextEvent();
 		} else if (matchesKey(data, "pageup")) {
 			this.scrollOffset = Math.max(0, this.scrollOffset - LOG_VISIBLE_ROWS);
 			this.cursorIndex = 0;
@@ -1727,6 +1754,43 @@ class AdvisorLogOverlay {
 		this.cachedRender = undefined;
 	}
 
+	/** Jump cursor to the first line of the previous event. */
+	private jumpToPrevEvent(): void {
+		if (!this.lineToEvent.length || !this.lines.length) return;
+		const curLine = this.scrollOffset + this.cursorIndex;
+		if (curLine <= 0) return;
+		const curEv = this.lineToEvent[curLine];
+		// Find the first line whose event differs from current
+		let target = curLine - 1;
+		while (target > 0 && this.lineToEvent[target] === curEv) target--;
+		if (this.lineToEvent[target] === curEv) return; // no different event found
+		// Now find the first line of that event
+		const targetEv = this.lineToEvent[target];
+		while (target > 0 && this.lineToEvent[target - 1] === targetEv) target--;
+		this.scrollToLine(target);
+	}
+
+	/** Jump cursor to the first line of the next event. */
+	private jumpToNextEvent(): void {
+		if (!this.lineToEvent.length || !this.lines.length) return;
+		const curLine = this.scrollOffset + this.cursorIndex;
+		if (curLine >= this.lines.length - 1) return;
+		const curEv = this.lineToEvent[curLine];
+		// Find the first line whose event differs from current
+		let target = curLine + 1;
+		while (target < this.lines.length && this.lineToEvent[target] === curEv) target++;
+		if (target >= this.lines.length || this.lineToEvent[target] === curEv) return; // no different event found
+		this.scrollToLine(target);
+	}
+
+	/** Set scrollOffset and cursorIndex so the given line is visible and focused. */
+	private scrollToLine(lineIdx: number): void {
+		if (lineIdx < this.scrollOffset || lineIdx >= this.scrollOffset + LOG_VISIBLE_ROWS) {
+			this.scrollOffset = Math.max(0, Math.min(this.maxScroll, lineIdx - Math.floor(LOG_VISIBLE_ROWS / 2)));
+		}
+		this.cursorIndex = lineIdx - this.scrollOffset;
+	}
+
 	handleDetailInput(data: string): void {
 		if (matchesKey(data, "escape")) { this.closeDetail(); return; }
 		const maxS = Math.max(0, this.detailLines.length - LOG_VISIBLE_ROWS);
@@ -1756,11 +1820,13 @@ class AdvisorLogOverlay {
 		const divider = makeLogDivider(innerW);
 		const center = makeLogCenter(innerW);
 
-		// (Re-)load trace data at each render (handles live updates during session)
-		const data = loadTraceData(this.logFile, innerW);
+		// (Re-)load trace data at each render (handles live updates during session).
+		// Subtract 3 from innerW: 2 for cursor prefix ("  " / "▶ ") + 1 for row's leading space.
+		const contentW = innerW - 3;
+		const data = loadTraceData(this.logFile, contentW);
 		this.lines = data.lines;
 		this.events = data.events;
-		this.lineToEvent = buildLineToEvent(this.events, innerW);
+		this.lineToEvent = buildLineToEvent(this.events, contentW);
 		this.maxScroll = Math.max(0, this.lines.length - LOG_VISIBLE_ROWS);
 		if (this.scrollOffset > this.maxScroll) this.scrollOffset = this.maxScroll;
 		if (this.cursorIndex >= Math.min(LOG_VISIBLE_ROWS, this.lines.length - this.scrollOffset)) {
@@ -1786,7 +1852,7 @@ class AdvisorLogOverlay {
 		result.push(divider());
 		result.push(row(dim(`${this.scrollOffset + 1}–${Math.min(this.scrollOffset + LOG_VISIBLE_ROWS, this.lines.length)}/${this.lines.length} lines`)));
 		result.push(emptyRow());
-		result.push(center(dim("↑↓/jk move  Enter detail  PgUp/PgDn  Home/End  r refresh  Esc close")));
+		result.push(center(dim("↑↓/jk move by event  Enter detail  PgUp/PgDn  Home/End  r refresh  Esc close")));
 		result.push(dim(`╰${"─".repeat(innerW)}╯`));
 
 		this.cachedRender = result;

@@ -71,9 +71,9 @@ Example `~/.pi/agent/modes.json`:
 
 `traceFile` is optional — when omitted, the trace is co-located with the session file.
 
-The trace file is co-located with the pi session JSONL:
+The trace file lives under `~/.pi/agent/advisor/`, mirroring the sessions directory structure so it never collides with pi's session discovery:
 ```
-~/.pi/agent/sessions/<project>/<session>.advisor-trace.jsonl
+~/.pi/agent/advisor/<project>/<session>.advisor-trace.jsonl
 ```
 
 ### Trace Event Types
@@ -97,7 +97,7 @@ Module-level helpers that power the tracing system. Config is merged from env va
 - `loadAdvisorTraceConfig(cwd)` — reads `modes.json` → `modes.advisor.trace` / `modes.advisor.traceFile`; env vars take precedence.
 - `loadModeSpecSync(cwd, modeName)` — synchronous variant of `loadModeSpec` for trace config.
 - `trace(payload)` — module-level helper; no-op when disabled, try/catch swallowed.
-- `resolveTraceFileFromSession(sessionFile)` — derives trace path from session JSONL path.
+- `resolveTraceFileFromSession(sessionFile)` — derives trace path under `~/.pi/agent/advisor/` mirroring the sessions directory structure. Falls back to co-location if the session file is outside the sessions dir.
 - `_traceFile` — module-level var; set from `ctx.sessionManager.getSessionFile()` in `session_start`.
 - `AdvisorRuntime.#usageSnapshot()` — serializable usage snapshot for review events.
 
@@ -108,8 +108,9 @@ Slash command that opens a scrollable TUI overlay showing the trace for the curr
 - `AdvisorLogOverlay` class — renders JSONL events with ANSI color by type/severity.
 - `showAdvisorLog(logFile, ctx)` — async entry point; calls `ctx.ui.custom()`.
 - Color coding: `review:ok` green, `review:failed` red, nit cyan, concern yellow, blocker red, compact magenta.
+- Note text shows `note:` label only on the first wrapped line; continuation lines are indented to the same width.
 - Requires `ADVISOR_TRACE=1` and the session to have produced at least one event.
-- Navigation: ↑↓/jk move cursor, PgUp/PgDn, Home/End, `r` refresh, Esc close.
+- Navigation: ↑↓/jk move by event (jump to first line of next/previous event), PgUp/PgDn, Home/End, `r` refresh, Esc close.
 - **Cursor + detail view**: `▶` marks the focused line. Enter opens a detail overlay showing the model's visible response (text + tool calls) for `review` events, or a pretty-printed JSON dump for other event types. Thinking content is omitted (internal reasoning, can be huge). Esc returns to the list. Detail view supports ↑↓/jk/PgUp/PgDn/Home/End scrolling.
 
 ## Configuration

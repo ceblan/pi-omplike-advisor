@@ -839,6 +839,7 @@ const BLOCK_BASE_MS = 15_000;
 let TRACE_ENABLED = !!(process.env.ADVISOR_TRACE || process.env.ADVISOR_TRACE_FILE);
 let TRACE_FILE_OVERRIDE: string | undefined = process.env.ADVISOR_TRACE_FILE ?? undefined;
 let _traceFile: string | undefined; // resolved from session file at session_start
+let _sessionFile: string | undefined; // resolved at session_start for per-session advisor state
 let _traceSeq = 0;
 let _traceModel: string | undefined; // set when runtime is built
 
@@ -918,6 +919,28 @@ function resolveTraceFileFromSession(sessionFile: string): string {
 	return path.join(agentDir, "advisor", rel.replace(/\.jsonl$/, ".advisor-trace.jsonl"));
 }
 
+/** Resolve the per-session advisor state file from the current session JSONL path.
+ * Places state files under ~/.pi/agent/advisor/ mirroring the sessions
+ * directory structure (same layout as trace files), so each session has its
+ * own on/off state independent of other sessions. */
+function resolveStateFileFromSession(sessionFile: string): string {
+	const expandUser = (p: string) => {
+		if (p === "~") return os.homedir();
+		if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+		return p;
+	};
+	const agentDir = process.env.PI_CODING_AGENT_DIR
+		? expandUser(process.env.PI_CODING_AGENT_DIR)
+		: path.join(os.homedir(), ".pi", "agent");
+
+	const sessionsDir = path.join(agentDir, "sessions");
+	const rel = path.relative(sessionsDir, sessionFile);
+	if (rel.startsWith("..") || path.isAbsolute(rel)) {
+		return sessionFile.replace(/\.jsonl$/, ".advisor-state.json");
+	}
+	return path.join(agentDir, "advisor", rel.replace(/\.jsonl$/, ".advisor-state.json"));
+}
+
 /** Extract readable text from an AssistantMessage for trace storage. Omits thinking (internal reasoning, can be huge). */
 // @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE#Trace Event Types]]
 function extractResponseText(msg: AssistantMessage): string {
@@ -988,19 +1011,27 @@ function agentDir(): string {
 	return path.join(os.homedir(), ".pi", "agent");
 }
 
-const STATE_FILE = () => path.join(agentDir(), ".advisor-state.json");
+const LEGACY_STATE_FILE = () => path.join(agentDir(), ".advisor-state.json");
 
-function loadEnabled(): boolean {
+// @lat: [[lat#pi-omplike-advisor#Advisor State (on/off)]]
+function loadEnabled(sessionFile?: string): boolean {
 	// Opt-out: enabled unless explicitly turned off (`/advisor off`).
+	// Per-session: if no sessionFile, default to enabled.
+	if (!sessionFile) return true;
+	const stateFile = resolveStateFileFromSession(sessionFile);
 	try {
-		return JSON.parse(fs.readFileSync(STATE_FILE(), "utf8")).enabled !== false;
+		return JSON.parse(fs.readFileSync(stateFile, "utf8")).enabled !== false;
 	} catch {
 		return true;
 	}
 }
-function saveEnabled(enabled: boolean): void {
+// @lat: [[lat#pi-omplike-advisor#Advisor State (on/off)]]
+function saveEnabled(enabled: boolean, sessionFile?: string): void {
+	if (!sessionFile) return;
+	const stateFile = resolveStateFileFromSession(sessionFile);
 	try {
-		fs.writeFileSync(STATE_FILE(), JSON.stringify({ enabled }), "utf8");
+		fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+		fs.writeFileSync(stateFile, JSON.stringify({ enabled }), "utf8");
 	} catch {}
 }
 
@@ -1106,7 +1137,7 @@ function loadSystemPrompt(cwd: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
-	let enabled = loadEnabled();
+	let enabled = true; // default; overridden at session_start from per-session state
 
 	// Lazily-built advisor state, rebuilt when cwd/model changes or session resets.
 	let runtime: AdvisorRuntime | undefined;
@@ -1222,11 +1253,15 @@ export default function (pi: ExtensionAPI) {
 	// paths can't drift.
 	// @lat: [[lat#pi-omplike-advisor#Tracing with ADVISOR_TRACE]]
 	function resetAdvisorState(ctx?: { sessionManager?: { getSessionFile?: () => string | undefined } }): void {
-		// Update the trace file path if the session has changed (fork, resume, new).
-		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE && ctx) {
+		// Update the trace file path and per-session state if the session has changed (fork, resume, new).
+		if (ctx) {
 			try {
 				const sf = ctx.sessionManager?.getSessionFile?.();
-				if (sf) _traceFile = resolveTraceFileFromSession(sf);
+				if (sf) {
+					_sessionFile = sf;
+					_traceFile = resolveTraceFileFromSession(sf);
+					enabled = loadEnabled(sf);
+				}
 			} catch {}
 		}
 		trace({ type: "session", event: "reset", model: activeModelLabel ?? null });
@@ -1361,6 +1396,30 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (event, ctx) => {
 		// Merge trace config from modes.json (env vars take precedence).
 		loadAdvisorTraceConfig((ctx as any).cwd ?? process.cwd());
+		// Load per-session advisor state (on/off).
+		try {
+			const sf = (ctx as any).sessionManager?.getSessionFile?.();
+			if (sf) {
+				_sessionFile = sf;
+				// Migration: if per-session file absent but legacy global file says disabled, inherit it.
+				const stateFile = resolveStateFileFromSession(sf);
+				if (!fs.existsSync(stateFile)) {
+					try {
+						const legacy = JSON.parse(fs.readFileSync(LEGACY_STATE_FILE(), "utf8")).enabled;
+						if (legacy === false) {
+							saveEnabled(false, sf);
+							enabled = false;
+						} else {
+							enabled = loadEnabled(sf);
+						}
+					} catch {
+						enabled = loadEnabled(sf);
+					}
+				} else {
+					enabled = loadEnabled(sf);
+				}
+			}
+		} catch {}
 		// Always refresh the trace file path on startup so the first session gets it.
 		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE) {
 			try {
@@ -1431,14 +1490,14 @@ export default function (pi: ExtensionAPI) {
 
 			if (arg === "on") {
 				enabled = true;
-				saveEnabled(true);
+				saveEnabled(true, _sessionFile);
 				const rt = await ensureRuntime(ctx as any);
 				ctx.ui.notify(rt ? `advisor on — ${activeModelLabel}` : `advisor on, but no advisor model available`, rt ? "info" : "warning");
 				return;
 			}
 			if (arg === "off") {
 				enabled = false;
-				saveEnabled(false);
+				saveEnabled(false, _sessionFile);
 				teardown();
 				ctx.ui.notify("advisor off", "info");
 				return;

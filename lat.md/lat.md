@@ -8,9 +8,13 @@ The core extension file is [[extensions/advisor.ts]]. It exports a default facto
 
 ## Advisor State (on/off)
 
-State persisted to `~/.pi/agent/.advisor-state.json` — a global file shared across all sessions. Enabled by default; disabled with `/advisor off`.
+State is per-session: each session has its own on/off file under `~/.pi/agent/advisor/` (same layout as trace files). Enabled by default; `/advisor off` affects only the current session.
 
-[[extensions/advisor.ts#loadEnabled]] reads the JSON file; returns `true` if absent. [[extensions/advisor.ts#saveEnabled]] writes `{ enabled }` to the file.
+[[extensions/advisor.ts#resolveStateFileFromSession]] derives the per-session path from the session JSONL file. [[extensions/advisor.ts#loadEnabled]] reads the JSON file; returns `true` if absent or no session context. [[extensions/advisor.ts#saveEnabled]] writes `{ enabled }` to the per-session file.
+
+The `enabled` closure variable is set to `true` at registration and overridden at `session_start` from the per-session file. When a per-session file doesn't exist yet, a one-time migration checks the legacy global `~/.pi/agent/.advisor-state.json` — if it says `enabled: false`, that state is inherited into the new per-session file so existing opt-outs are preserved. The legacy file (`LEGACY_STATE_FILE`) is only read for migration, never written.
+
+`_sessionFile` is a module-level var set at `session_start` (and refreshed in `resetAdvisorState`) so `/advisor on|off` can persist to the correct per-session path. Sessions without a `sessionManager` default to enabled and can toggle in-memory only (no persistence).
 
 ## Delivery Model
 

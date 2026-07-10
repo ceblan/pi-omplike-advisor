@@ -923,6 +923,7 @@ function resolveTraceFileFromSession(sessionFile: string): string {
  * Places state files under ~/.pi/agent/advisor/ mirroring the sessions
  * directory structure (same layout as trace files), so each session has its
  * own on/off state independent of other sessions. */
+// @lat: [[lat#pi-omplike-advisor#Advisor State (on/off)]]
 function resolveStateFileFromSession(sessionFile: string): string {
 	const expandUser = (p: string) => {
 		if (p === "~") return os.homedir();

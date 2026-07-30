@@ -1140,6 +1140,12 @@ function loadSystemPrompt(cwd: string): string {
 export default function (pi: ExtensionAPI) {
 	let enabled = true; // default; overridden at session_start from per-session state
 
+	// /nal bypass: per-turn flag to skip the advisor review for this prompt.
+	// Two-phase: pending (set by the nal:bypass event listener) → active
+	// (consumed at before_agent_start). See [[extensions/nal-extension#Nal Extension]].
+	let nalBypassPending = false;
+	let nalBypassActive = false;
+
 	// Lazily-built advisor state, rebuilt when cwd/model changes or session resets.
 	let runtime: AdvisorRuntime | undefined;
 	let activeModelLabel: string | undefined;
@@ -1330,6 +1336,12 @@ export default function (pi: ExtensionAPI) {
 
 	// Capture the user prompt so it rides the next turn delta to the advisor.
 	pi.on("before_agent_start", (event) => {
+		// /nal bypass: consume pending → active for THIS turn only. If no new
+		// pending was set (normal prompt), clear any stale active so a previous
+		// /nal turn can't leak into this one. Mirrors the lat.ts bypass. Done
+		// BEFORE the !enabled check so the flag never dangles while advisor is off.
+		nalBypassActive = nalBypassPending;
+		nalBypassPending = false;
 		if (!enabled) return;
 		// The user is driving a new turn; clear any post-abort auto-resume suppression.
 		autoResumeSuppressed = false;
@@ -1337,6 +1349,10 @@ export default function (pi: ExtensionAPI) {
 		// late nit from an earlier still-draining review can't wrongly claim the user
 		// already has a final answer. (Re-set accurately at this turn's turn_end.)
 		currentTurnTerminal = false;
+		// /nal: skip ONLY the prompt capture for this turn. The resets above stay
+		// unconditional on the enabled path: a prior turn's async review may still
+		// be draining and its late deliverAdvice nit reads those flags.
+		if (nalBypassActive) return;
 		pendingUserPrompt = event.prompt;
 	});
 
@@ -1346,7 +1362,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", async (event, ctx) => {
 		// Test seam: skip live model review (keeps the /advisor test delivery path) so
 		// nit delivery can be tested in the pi harness without the advisor model.
-		if (!enabled || process.env.ADVISOR_NO_REVIEW) return;
+		if (!enabled || process.env.ADVISOR_NO_REVIEW || nalBypassActive) return;
 
 		// Record terminality BEFORE any await: a nit from an EARLIER, still-draining
 		// review can fire its deliverAdvice callback during the ensureRuntime() await
@@ -1437,6 +1453,12 @@ export default function (pi: ExtensionAPI) {
 	// Tool-path handoff replaces the transcript without a session_start event
 	// (low-level sessionManager.newSession()), so reset off this explicit signal.
 	pi.events.on(HANDOFF_SESSION_REPLACED_CHANNEL, () => resetAdvisorState());
+
+	// @lat: [[extensions/nal-extension#Nal Extension#Advisor Bypass Hook]]
+	// /nal: receive the bypass signal from the nal extension (shared event bus).
+	pi.events.on("nal:bypass", () => {
+		nalBypassPending = true;
+	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		// Capture final session file path before teardown clears state.

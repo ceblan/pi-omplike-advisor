@@ -6,13 +6,24 @@
  * Enable with `/advisor on` (persisted). The advisor model defaults to
  * openrouter/z-ai/glm-5.2 (override via an "advisor" entry in modes.json).
  *
- * Delivery model. Nothing here is a hard interrupt: upstream pi's extension
- * surface delivers via `steer` (the message folds in at the agent's next step
- * boundary; `triggerTurn` additionally wakes an idle agent). We never call
+ * Delivery model. Every advise() call enters one shared queue; only primary turn
+ * boundaries or advisor-review completion flush it. Nothing is a hard interrupt:
+ * upstream pi's extension surface delivers via `steer` (the message folds in at
+ * the agent's next-step boundary; `triggerTurn` additionally wakes an idle agent). We never call
  * `abort()`. So:
  *
- *   nit      → delivered immediately (steer + triggerTurn), tagged as raised
- *              about an earlier step. Low-stakes; mild staleness is fine.
+ *   nit      → tagged as raised about an earlier step. If observed while an
+ *              assistant turn is running, delivery waits for turn_end because
+ *              Pi would not insert its steer before then anyway: non-terminal
+ *              turns flush it before the next step, while terminal turns route
+ *              it through final-review reconfirmation. Thus obsolete lagging
+ *              nits are dropped and survivors delivered after a final answer
+ *              carry the self-contained-restatement directive. Deferral can
+ *              place intervening user/extension steers before the advisory;
+ *              correctness of terminal classification takes precedence over
+ *              preserving callback-time queue order.
+ *              The terminal best-effort path ships only concerns/blockers (an
+ *              unconfirmed nit is what holding was meant to keep away).
  *   concern  → ALWAYS held, never steered on first emission.
  *   blocker  → ALWAYS held, never steered on first emission.
  *
@@ -38,7 +49,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { Agent, type AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Model, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Model, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, createReadOnlyTools } from "@earendil-works/pi-coding-agent";
 import { Container, Text, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -105,8 +116,9 @@ export function isTerminalTurn(message: { content?: ReadonlyArray<{ type: string
 
 /** Structural slice of AdvisorRuntime the catch-up block needs (so it's testable). */
 export interface TurnBlockRuntime {
-	readonly hasHeld: boolean;
-	takeHeld(): AdvisorNote[];
+	readonly hasHighPriority: boolean;
+	takeAllAdvice(): AdvisorNote[];
+	requeueAdvice(note: string, severity?: AdvisorSeverity): void;
 	waitUntilSettled(timeoutMs: number, signal?: AbortSignal): Promise<"settled" | "timeout" | "aborted" | "failed">;
 }
 
@@ -121,9 +133,11 @@ export interface TurnBlockRuntime {
  *                  notes and lengthen the next wait (return consecutiveBlocks+1).
  * - On settle: steer in whatever survived reconfirmation (may be empty), reset streak.
  * - On timeout / failed reconfirm (advisor errored out): non-terminal keeps the
- *   held notes and lengthens the next wait; terminal delivers best-effort (the
- *   agent did no follow-up — it stopped — so held notes are current, and it's the
- *   last chance before control returns to the user).
+ *   queued advice and lengthens the next wait; terminal delivers concerns/blockers
+ *   best-effort (it's the last chance before control returns to the user, and
+ *   the stakes justify an unconfirmed delivery) but requeues NITS without marking
+ *   them reconfirmed. A successful late review can then prune or confirm them;
+ *   after failure, the next primary boundary applies normal nit policy.
  * - On abort (user hit Escape): bail, keep held notes + streak.
  */
 // @lat: [[lat#pi-omplike-advisor#Catch-up Block]]
@@ -141,7 +155,7 @@ export async function runTurnBlock(opts: {
 	const { terminal, runtime } = opts;
 	const baseMs = opts.baseMs ?? 15_000;
 	const capMs = opts.capMs ?? 120_000;
-	if (!terminal && !runtime.hasHeld) return 0;
+	if (!terminal && !runtime.hasHighPriority) return 0;
 
 	const hadHeld = runtime.hasHeld;
 	const timeoutMs = terminal ? capMs : nextBackoffMs(opts.consecutiveBlocks, baseMs, capMs);
@@ -158,8 +172,8 @@ export async function runTurnBlock(opts: {
 	}
 	if (result === "settled") {
 		// Only a successful reconfirmation settles; the advisor has pruned recanted
-		// notes, so #held is the confirmed survivor set.
-		const held = runtime.takeHeld();
+		// entries, so the shared queue is the confirmed survivor set.
+		const held = runtime.takeAllAdvice();
 		if (held.length) opts.deliverHeld(held, { terminal });
 		opts.trace?.({ type: "block", terminal, hadHeld, consecutiveIn: opts.consecutiveBlocks, timeoutMs, result: "settled", consecutiveOut: 0, deliveredCount: held.length });
 		return 0;
@@ -167,9 +181,13 @@ export async function runTurnBlock(opts: {
 	// timeout OR failed (advisor errored 3x and dropped the reconfirm). Either way
 	// the held notes are NOT confirmed.
 	if (terminal) {
-		const held = runtime.takeHeld();
-		if (held.length) {
-			opts.deliverHeld(held, { terminal: true });
+		// Best-effort only for concerns/blockers. Requeue nits WITHOUT marking a
+		// reconfirmation; a late successful review may still prune them.
+		const held = runtime.takeAllAdvice();
+		const high = held.filter((n) => isHighSeverity(n.severity));
+		for (const n of held) if (!isHighSeverity(n.severity)) runtime.requeueAdvice(n.note, n.severity);
+		if (high.length) {
+			opts.deliverHeld(high, { terminal: true });
 			opts.notify("advisor didn't reconfirm in time; delivering held advice anyway");
 		}
 		opts.trace?.({ type: "block", terminal, hadHeld, consecutiveIn: opts.consecutiveBlocks, timeoutMs, result, consecutiveOut: 0, deliveredCount: held.length });
@@ -210,8 +228,8 @@ export function parseAdvisorTestArgs(args: string): { severity: AdvisorSeverity;
  * The advise tool. Dedupes by normalized note text + severity rank: a repeat at
  * the same-or-lower severity is dropped, a real escalation (nit→concern→blocker)
  * passes through. Dedup is recorded only when the note is actually *delivered*
- * (`onAdvice` returns true) — a note that is held for reconfirmation returns
- * false and is left unrecorded so it can re-fire and land once it's confirmed.
+ * (`onAdvice` returns true). Queued or dropped advice returns false and stays
+ * unrecorded until its actual boundary delivery.
  */
 export class AdviseTool {
 	readonly name = "advise";
@@ -221,12 +239,8 @@ export class AdviseTool {
 	readonly parameters = adviseSchema as any;
 	#delivered = new Map<string, number>();
 
-	// onAdvice returns true if the note was delivered, false if it was held
-	// (high severity) and should be re-offered/reconfirmed later.
-	constructor(
-		private readonly onAdvice: (note: string, severity?: AdvisorSeverity) => boolean,
-		private readonly onTrace?: (payload: Record<string, unknown>) => void,
-	) {}
+	// onAdvice returns true if delivered, false if queued or dropped.
+	constructor(private readonly onAdvice: (note: string, severity?: AdvisorSeverity) => boolean) {}
 
 	resetDelivered(): void {
 		this.#delivered.clear();
@@ -252,9 +266,8 @@ export class AdviseTool {
 		}
 		const delivered = this.onAdvice(args.note, args.severity);
 		if (!delivered) {
-			// Held for reconfirmation. onTrace for held notes is emitted inside
-			// AdvisorRuntime.hold() to capture the escalated flag; skip here.
-			return { content: [{ type: "text", text: "Held pending reconfirmation." }], details: { ...args, held: true } };
+			// Not recorded: it is queued for a boundary or dropped as stale.
+			return { content: [{ type: "text", text: "Queued for boundary delivery (or dropped as stale)." }], details: { ...args, held: true } };
 		}
 		this.onTrace?.({ type: "advise", severity: args.severity ?? "nit", note: args.note, deduped: false, held: false });
 		this.#delivered.set(key, rank);
@@ -271,9 +284,10 @@ const escapeXml = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, 
  * Render notes as the agent-facing message body: one `<advisory>` per note.
  * `stale` adds a `context` attribute noting the advice is about an earlier step
  * (used for nits, which the advisor always raises a little behind the agent).
- * `finalAnswer` appends guidance for advice that arrives AFTER the agent had
- * already returned a final answer this turn (a terminal/stop turn): if the agent
- * acts on it, it should reply with a fresh, self-contained final answer rather
+ * `finalAnswer` appends guidance for advice delivered as a followup to a terminal
+ * message: at the moment it is steered in, the primary is stopped having returned
+ * a final answer this turn — regardless of which turn generated the note. If the
+ * agent acts on it, it should reply with a fresh, self-contained final answer rather
  * than a terse follow-up — so the user reads one complete answer, not a
  * back-and-forth thread it has to stitch together.
  */
@@ -290,6 +304,9 @@ export function formatAdvisoryContent(notes: readonly AdvisorNote[], opts?: { st
 	return `${body}\n\nYou had already returned a final answer to the user this turn. If you act on the advice above, respond with a new, self-contained final answer that fully stands on its own — do NOT write a terse follow-up that assumes the user read your previous message. The user should be able to read your new reply alone and get the complete answer.`;
 }
 
+/** Where the primary is in its turn lifecycle. */
+export type PrimaryTurnState = "running" | "ended-terminal" | "ended-nonterminal";
+
 // ---- transcript delta formatting (primary turn → markdown for the advisor) ----
 
 // No truncation of the delta. The advisor is a peer reviewer (its own model, its
@@ -301,8 +318,8 @@ export function formatAdvisoryContent(notes: readonly AdvisorNote[], opts?: { st
 //
 // Input-budget policy (advisor self-compaction): the advisor's context is a pure
 // linear accumulation of INDEPENDENT turn deltas — no essential cross-turn state
-// lives in the agent's message history (held notes live in #held and ride the
-// reconfirm preamble, not the transcript). So when the advisor's own context
+// lives in the agent's message history (pending advice lives in the shared queue
+// and rides the reconfirm preamble, not the transcript). So when the advisor's own context
 // approaches the window it self-compacts: #drain clears ONLY the agent's message
 // history (#softReset) and replays the current batch into a fresh context. Two
 // triggers — PROACTIVE (before prompting, when usage crosses COMPACT_AT_PERCENT)
@@ -318,7 +335,41 @@ function textOf(content: Array<{ type: string; text?: string }>): string {
 	return content.filter((c) => c.type === "text" && typeof c.text === "string").map((c) => c.text as string).join("");
 }
 
-/** Format one primary turn (optionally preceded by the user prompt) as markdown. */
+// Render any tool-call argument value as readable text with REAL newlines preserved
+// at EVERY depth. We never JSON.stringify content: that escapes every real newline
+// into a literal backslash-n (so a heredoc body reaches the advisor as `<<'EOF'\n...`
+// — the exact bug that produced a bogus "garbled markdown" advisory), and escaping
+// only at the top level merely pushes the bug into nested strings (e.g. edits[].oldText).
+// String leaves ride verbatim; containers are walked. Tool args are plain JSON data
+// from the model, so there are no cycles or non-serializable leaves to guard against;
+// a depth cap is the only (never-hit-in-practice) backstop.
+function renderArgValue(v: unknown, indent: string, depth: number): string {
+	// Multiline strings ride raw on following lines — NOT re-indented, which would
+	// alter the very content (e.g. a heredoc body) the advisor must see verbatim.
+	if (typeof v === "string") return v.includes("\n") ? `\n${v}` : ` ${v}`;
+	if (v === null || typeof v !== "object") return ` ${String(v)}`;
+	if (depth >= 8) return " […]";
+	const childIndent = `${indent}  `;
+	if (Array.isArray(v)) {
+		if (v.length === 0) return " []";
+		return v.map((e, i) => `\n${indent}- [${i}]${renderArgValue(e, childIndent, depth + 1)}`).join("");
+	}
+	const entries = Object.entries(v as Record<string, unknown>);
+	if (entries.length === 0) return " {}";
+	return entries.map(([k, val]) => `\n${indent}${k}:${renderArgValue(val, childIndent, depth + 1)}`).join("");
+}
+
+function renderToolArgs(args: Record<string, unknown> | undefined): string {
+	if (!args || typeof args !== "object") return "";
+	const entries = Object.entries(args);
+	if (entries.length === 0) return "";
+	return entries.map(([k, v]) => `${k}:${renderArgValue(v, "  ", 0)}`).join("\n");
+}
+
+// Format one primary turn (optionally preceded by the user prompt) as a markdown
+// string with REAL newlines throughout (renderToolArgs keeps arg content verbatim).
+// The sections are joined with explicit "\n\n" here so the boundary never depends on
+// how a provider concatenates content parts — see buildReviewMessages.
 export function formatTurnDelta(opts: {
 	userPrompt?: string;
 	assistant?: AssistantMessage;
@@ -360,13 +411,8 @@ export function formatTurnDelta(opts: {
 					const p = (c.arguments as { path?: string }).path ?? "?";
 					sub.push(`→ tool \`${c.name}\`(${p}) — ${edits.length} block(s); diff in tool result`);
 				} else {
-					let args: string;
-					try {
-						args = JSON.stringify(c.arguments);
-					} catch {
-						args = "<unserializable>";
-					}
-					sub.push(`→ tool \`${c.name}\`(${args})`);
+					const argsText = renderToolArgs(c.arguments as Record<string, unknown> | undefined);
+					sub.push(argsText ? `→ tool \`${c.name}\`:\n${argsText}` : `→ tool \`${c.name}\``);
 				}
 			}
 		}
@@ -390,6 +436,25 @@ export function formatTurnDelta(opts: {
 		parts.push(`#### Tool result: \`${tr.toolName}\`${tr.isError ? " (error)" : ""}\n\n${body || "(no text output)"}`);
 	}
 	return parts.join("\n\n");
+}
+
+// Assemble a review prompt as a BATCH of user messages: a header/reconfirm turn,
+// then one user turn per primary-turn delta. Each message carries exactly ONE text
+// block whose internal section separators ("\n\n") are explicit, so nothing depends
+// on how a provider joins multiple content parts within a message. Between turns:
+// OpenAI-family endpoints (OpenRouter, the default) keep them as distinct turns;
+// Anthropic-family folds consecutive user turns into one (\n-joined, per the Messages
+// API). Each turn starts with a #### / ### header, so it stays legible either way,
+// and arg content rides verbatim (real newlines, no \n-escaping) — the whole point.
+export function buildReviewMessages(preamble: string, batch: string[]): UserMessage[] {
+	const now = Date.now();
+	const messages: UserMessage[] = [
+		{ role: "user", content: [{ type: "text", text: `### Session update\n\n${preamble}`.trimEnd() }], timestamp: now },
+	];
+	for (const delta of batch) {
+		if (delta.trim()) messages.push({ role: "user", content: [{ type: "text", text: delta }], timestamp: now });
+	}
+	return messages;
 }
 
 // ---- build the persistent advisor Agent ----
@@ -429,12 +494,14 @@ function buildAdvisorAgent(opts: {
  */
 export class AdvisorRuntime {
 	#pending: string[] = [];
-	#held: AdvisorNote[] = [];
+	// The ONE pending-advice queue. Nits, concerns, and blockers all enter here;
+	// boundary policy decides which severities can leave and when.
+	#advice: AdvisorNote[] = [];
 	// Keys re-raised during the in-flight review; drives the post-review prune.
 	#reraised: Set<string> | undefined;
 	// Outcome of the most recently completed drain batch: "ok" (successful review)
 	// or "failed" (errored 3x and dropped). Lets waitUntilSettled distinguish a
-	// genuine settle from a give-up, so held notes aren't delivered as if confirmed.
+	// genuine settle from a give-up, so queued advice isn't delivered as confirmed.
 	#lastOutcome: "ok" | "failed" | undefined;
 	// Epoch of the in-flight review; advice callbacks are honored only while it still
 	// matches #epoch. A reset/dispose bumps #epoch, orphaning a stale review whose
@@ -467,16 +534,16 @@ export class AdvisorRuntime {
 		private readonly retryDelayMs = 1000,
 		private readonly onDebug?: (...a: unknown[]) => void,
 		compactAtPercent = 80,
-		private readonly onTrace?: (payload: Record<string, unknown>) => void,
+		private readonly onSettled?: (outcome: "ok" | "failed") => void,
 	) {
 		this.compactAtPercent = compactAtPercent;
 	}
 
 	/**
 	 * Self-compaction: clear ONLY the advisor agent's own message history,
-	 * preserving the pending queue, held notes, backlog, failure count, and settle
-	 * waiters. Safe because the agent transcript is a pure linear accumulation of
-	 * independent turn deltas — no essential cross-turn state lives there (held
+	 * preserving pending deltas/advice, backlog, failure count, and settle waiters.
+	 * Safe because the agent transcript is a pure linear accumulation of independent
+	 * turn deltas — no essential cross-turn state lives there (held
 	 * notes ride the reconfirm preamble). Unlike reset(), this does NOT bump the
 	 * epoch (the in-flight review is ours, not orphaned) nor drop queued/held work.
 	 */
@@ -509,55 +576,47 @@ export class AdvisorRuntime {
 		return !this.#busy && this.#pending.length === 0;
 	}
 
-	/** Whether any high-severity note is currently held awaiting reconfirmation. */
-	get hasHeld(): boolean {
-		return this.#held.length > 0;
+	/** Whether the shared queue contains anything worth blocking a mid-run turn for. */
+	get hasHighPriority(): boolean {
+		return this.#advice.some((n) => isHighSeverity(n.severity));
 	}
 
-	/**
-	 * Stash a high-severity note for reconfirmation. It rides the next review as a
-	 * reconfirm preamble (see `#drain`); survivors are taken via `takeHeld()` and
-	 * steered in by the catch-up block once the advisor settles. Deduped by note
-	 * text so re-raising during a reconfirm doesn't pile up duplicates; the re-raise
-	 * is recorded so the post-review prune keeps it.
-	 */
-	hold(note: string, severity?: AdvisorSeverity): void {
+	#upsertAdvice(note: string, severity?: AdvisorSeverity): void {
 		if (this.disposed) return;
 		const key = dedupeKey(note);
-		this.#reraised?.add(key);
-		const existing = this.#held.find((n) => dedupeKey(n.note) === key);
-		if (!existing) {
-			this.#held.push({ note, severity });
-			this.onTrace?.({ type: "hold", severity: severity ?? "nit", note, escalated: false });
-		} else if (rankOf(severity) > rankOf(existing.severity)) {
-			// Honor an escalation (e.g. a held concern re-raised as a blocker).
-			existing.severity = severity;
-			this.onTrace?.({ type: "hold", severity: severity ?? "nit", note, escalated: true });
-		}
+		const existing = this.#advice.find((n) => dedupeKey(n.note) === key);
+		if (!existing) this.#advice.push({ note, severity });
+		else if (rankOf(severity) > rankOf(existing.severity)) existing.severity = severity;
 	}
 
-	/** Remove and return the currently-held notes (the reconfirmation survivors). */
-	takeHeld(): AdvisorNote[] {
-		return this.#held.splice(0);
+	/** Advisor observation: upsert and count as a genuine reconfirmation. */
+	enqueueAdvice(note: string, severity?: AdvisorSeverity): void {
+		if (this.disposed) return;
+		this.#reraised?.add(dedupeKey(note));
+		this.#upsertAdvice(note, severity);
+	}
+
+	/** Boundary bookkeeping: put advice back without faking a reconfirmation. */
+	requeueAdvice(note: string, severity?: AdvisorSeverity): void {
+		this.#upsertAdvice(note, severity);
+	}
+
+	/** Drain nits only; concerns/blockers remain queued for reconfirmation. */
+	takeNits(): AdvisorNote[] {
+		const nits = this.#advice.filter((n) => !isHighSeverity(n.severity));
+		this.#advice = this.#advice.filter((n) => isHighSeverity(n.severity));
+		return nits;
+	}
+
+	/** Drain every queued survivor after successful boundary reconciliation. */
+	takeAllAdvice(): AdvisorNote[] {
+		return this.#advice.splice(0);
 	}
 
 	/** Whether advice from the in-flight review is still valid (not orphaned by a
 	 *  reset/dispose). The delivery layer consults this to drop late stale callbacks. */
 	get acceptingAdvice(): boolean {
 		return !this.disposed && this.#reviewEpoch === this.#epoch;
-	}
-
-	/**
-	 * If `note` matches a currently-held note, count it as a reconfirmation (so the
-	 * post-review prune keeps it) and return true. Lets the delivery layer suppress a
-	 * de-escalation (a held blocker re-raised as a nit) instead of dropping the
-	 * blocker and shipping a nit.
-	 */
-	reconfirmIfHeld(note: string): boolean {
-		const key = dedupeKey(note);
-		if (!this.#held.some((n) => dedupeKey(n.note) === key)) return false;
-		this.#reraised?.add(key);
-		return true;
 	}
 
 	/**
@@ -630,13 +689,7 @@ export class AdvisorRuntime {
 		return { input, output, cost, contextTokens, contextPercent };
 	}
 
-	/** Serializable usage snapshot for trace events. */
-	#usageSnapshot(): Record<string, unknown> {
-		const u = this.usage;
-		return { input: u.input, output: u.output, cost: u.cost, ctxTok: u.contextTokens, ctxPct: u.contextPercent };
-	}
-
-	/** Queue a rendered primary-turn delta for review. */
+	/** Queue a rendered primary-turn delta (markdown string) for review. */
 	push(deltaText: string): void {
 		if (this.disposed || !deltaText.trim()) return;
 		this.#pending.push(deltaText);
@@ -648,7 +701,7 @@ export class AdvisorRuntime {
 	reset(): void {
 		this.#epoch++;
 		this.#pending = [];
-		this.#held = [];
+		this.#advice = [];
 		this.#reraised = undefined;
 		this.#lastOutcome = undefined;
 		this.#backlog = 0;
@@ -669,7 +722,7 @@ export class AdvisorRuntime {
 		this.disposed = true;
 		this.#epoch++;
 		this.#pending = [];
-		this.#held = [];
+		this.#advice = [];
 		this.#reraised = undefined;
 		this.#lastOutcome = undefined;
 		this.#backlog = 0;
@@ -689,26 +742,35 @@ export class AdvisorRuntime {
 				// Rough gauge of how many turns are still unreviewed (status display only).
 				this.#backlog = Math.max(0, this.#backlog - turns);
 				const epoch = this.#epoch;
-				// Re-offer held notes as a reconfirm preamble WITHOUT removing them from
-				// #held: hasHeld/takeHeld must stay accurate while this review is in flight
-				// (the catch-up block reads them concurrently — `push()` runs `#drain` up to
-				// the first await, so a splice here would empty #held before the block even
-				// looks). After a successful review we prune any offered note the advisor
-				// did NOT re-raise (it's been resolved).
-				const offered = [...this.#held];
+				// Re-offer the shared advice queue without removing it. On success, entries
+				// not re-raised are resolved and pruned. Snapshot by value so a discarded
+				// overflow attempt can restore prior severities without resurrecting entries
+				// concurrently drained at a primary turn boundary.
+				const offered = this.#advice.map((n) => ({ ...n }));
 				const offeredKeys = new Set(offered.map((n) => dedupeKey(n.note)));
 				const preamble = formatReconfirmPreamble(offered);
 				this.#reraised = new Set();
 				this.#reviewEpoch = epoch;
-				const prompt = batch.join("\n\n---\n\n");
+				const messages = buildReviewMessages(preamble, batch);
+				const promptChars = messages.reduce(
+					(n, m) =>
+						n +
+						(Array.isArray(m.content)
+							? m.content.reduce(
+									(k: number, b: { type: string; text?: string }) => k + (b.type === "text" ? (b.text?.length ?? 0) : 0),
+									0,
+								)
+							: 0),
+					0,
+				);
 				// A review "fails" either by throwing OR — the common case — by resolving
 				// with an assistant message whose stopReason is "error"/"aborted" (the agent
 				// loop records provider failures that way instead of throwing). A failed
-				// review must NOT prune held notes (we'd drop them as if recanted).
+				// review must NOT prune queued advice (we'd drop it as if recanted).
 				let failed = false;
 				// PROACTIVE self-compaction: if our own context has crossed the budget,
 				// clear the agent history now so this batch replays into a fresh context
-				// (held notes survive via the reconfirm preamble) instead of marching into
+				// (queued advice survives via the reconfirm preamble) instead of marching into
 				// an overflow. Skipped when already fresh (nothing to reclaim).
 				const pct = this.usage.contextPercent;
 				if (pct !== null && pct >= this.compactAtPercent && this.agent.state.messages.length > 0) {
@@ -726,8 +788,8 @@ export class AdvisorRuntime {
 					// doesn't fit, so it falls through to the failed handling below.
 					let last: AssistantMessage | undefined;
 					for (let attempt = 0; attempt < 2; attempt++) {
-						this.onDebug?.("prompting advisor agent, delta chars=", prompt.length, "held=", offered.length);
-						await this.agent.prompt(`### Session update\n\n${preamble}${prompt}`);
+						this.onDebug?.("prompting advisor agent, delta chars=", promptChars, "held=", offered.length);
+						await this.agent.prompt(messages);
 						if (this.#epoch !== epoch) {
 							stale = true;
 							break; // reset/dispose during the prompt; batch is stale
@@ -737,16 +799,13 @@ export class AdvisorRuntime {
 							this.onDebug?.("advisor context overflow, self-compacting (reactive) and replaying batch fresh");
 							this.onTrace?.({ type: "compact", trigger: "reactive", ctxPctBefore: this.usage.contextPercent, threshold: this.compactAtPercent });
 							this.#softReset();
-							// Roll back any concern/blocker the DISCARDED overflowed attempt held:
-							// it was raised against a truncated view, and offeredKeys was snapshotted
-							// pre-attempt so the success-prune below can't reach it — left in place
-							// it would later deliver (e.g. terminal best-effort) as if confirmed.
-							// The fresh replay re-raises it if genuine; otherwise it's correctly
-							// gone. Exact: #held only GROWS during an attempt (hold() never removes),
-							// so restoring the pre-batch snapshot drops exactly the attempt's adds.
-							// (Nits were already steered + recorded in #delivered, which survives
-							// softReset, so the replay dedupes them — no double-fire.)
-							this.#held = offered.slice();
+							// Roll back attempt-only queue mutations by intersection. Concurrently
+							// drained entries stay gone; surviving pre-attempt entries regain severity.
+							const before = new Map(offered.map((n) => [dedupeKey(n.note), n]));
+							this.#advice = this.#advice.flatMap((current) => {
+								const prior = before.get(dedupeKey(current.note));
+								return prior ? [{ ...current, severity: prior.severity }] : [];
+							});
 							this.#reraised = new Set();
 							continue;
 						}
@@ -760,16 +819,16 @@ export class AdvisorRuntime {
 					if (last?.stopReason === "error" || last?.stopReason === "aborted" || last?.stopReason === "length") {
 						// error/aborted = provider failure (recorded, not thrown); length =
 						// truncated review (a fresh replay still didn't fit) — in all three the
-						// advisor didn't finish, so don't prune held notes on its accidental
+						// advisor didn't finish, so don't prune queued advice on its accidental
 						// "silence".
 						this.onDebug?.("advisor review incomplete, stop=", last?.stopReason, "err=", last?.errorMessage ?? "-");
 						failed = true;
 					} else {
-						// Success: prune recanted holds (offered notes the advisor stayed silent on).
+						// Success: prune offered queue entries the advisor stayed silent on.
 						for (const key of offeredKeys) {
 							if (!this.#reraised?.has(key)) {
-								const i = this.#held.findIndex((n) => dedupeKey(n.note) === key);
-								if (i >= 0) this.#held.splice(i, 1);
+								const i = this.#advice.findIndex((n) => dedupeKey(n.note) === key);
+								if (i >= 0) this.#advice.splice(i, 1);
 							}
 						}
 						this.#lastOutcome = "ok";
@@ -803,7 +862,14 @@ export class AdvisorRuntime {
 			}
 		} finally {
 			this.#busy = false;
-			if (this.idle) this.#notifySettled();
+			if (this.idle) {
+				this.#notifySettled();
+				try {
+					this.onSettled?.(this.#lastOutcome === "failed" ? "failed" : "ok");
+				} catch (e) {
+					this.onDebug?.("advisor onSettled callback threw", String(e));
+				}
+			}
 		}
 	}
 }
@@ -813,6 +879,11 @@ export class AdvisorRuntime {
 // ===========================================================================
 
 const ADVISORY_TYPE = "advisory";
+// Footer status key. Statuses are ordered alphabetically by key; "q-advisor"
+// sorts after "permissions"/"provider-system-prompt" but before "sub-bar", so
+// Advisor shows as a middle segment. Change this to reposition it (e.g.
+// "a-advisor" for leftmost).
+const STATUS_KEY = "q-advisor";
 const DEBUG = !!process.env.ADVISOR_DEBUG;
 const dbg = (...a: unknown[]) => {
 	if (DEBUG) console.error("[advisor]", ...a);
@@ -1111,7 +1182,8 @@ Cite the exact instruction or risk.
   - Produce something fundamentally unsound.
 - Verify thoroughly before raising.
 
-concern/blocker are held and reconfirmed before they reach the agent: you may be
+concern/blocker (and occasionally a nit you raised just as the agent was
+finishing) are held and reconfirmed before they reach the agent: you may be
 shown your held advisories again alongside newer activity. Re-raise EACH that still
 applies (same severity, or higher if it's gotten worse — never lower) — this is not a
 repeat, and re-raising several is fine here. Stay silent on any the agent has since
@@ -1167,77 +1239,119 @@ export default function (pi: ExtensionAPI) {
 	// the user just stopped. Cleared when the user drives the next turn.
 	let autoResumeSuppressed = false;
 
-	// Whether the primary is currently stopped, having returned a final answer (the
-	// most recent turn was terminal and the user hasn't driven a new one yet). When
-	// true, advice we steer in wakes the stopped agent for a follow-up turn, so we
-	// tell it to reply with a fresh, self-contained final answer rather than a
-	// back-and-forth the user must stitch together. Set at turn_end (before any
-	// await, since late nit callbacks read it) and cleared at before_agent_start.
-	let currentTurnTerminal = false;
+	// One source of truth for which primary boundary a queue flush belongs to.
+	let turnState: PrimaryTurnState = "ended-nonterminal";
+
+	// ---- statusbar: minimalistic per-session advisor cost ----
+	// Reflects the live advisor lifetime cost (rt.usage.cost) in the footer status
+	// bar as `│ Advisor: $N`. Cleared when the advisor is off or torn down.
+	//
+	// Footer ordering: pi sorts extension statuses alphabetically BY KEY and joins
+	// them with a single space (no separators of its own). So the key controls
+	// position and we draw our own `│` divider in the text. STATUS_KEY sorts after
+	// "permissions"/"provider-system-prompt" but before "sub-bar", placing Advisor as
+	// a middle segment rather than the leftmost.
+	//
+	// LEADING bar only (no trailing): whatever follows draws its own separator
+	// (e.g. pi-sub-bar with statusLeadingDivider:true starts with `│`), so a trailing
+	// bar here would double up (`│ Advisor │ │ …`).
+	function updateStatus(ctx: unknown): void {
+		const ui = (ctx as {
+			ui?: { setStatus?: (k: string, t: string | undefined) => void; theme?: { fg: (c: string, s: string) => string } };
+		}).ui;
+		if (!ui?.setStatus) return;
+		if (!enabled || !runtime) {
+			ui.setStatus(STATUS_KEY, undefined);
+			return;
+		}
+		const bar = ui.theme ? ui.theme.fg("dim", "│") : "│";
+		ui.setStatus(STATUS_KEY, `${bar} Advisor: $${runtime.usage.cost.toFixed(2)}`);
+	}
 
 	// ---- advice delivery into the primary session ----
-	// Called synchronously by the advise tool during a review. Returns true if the
-	// note was delivered now (recorded for dedup), false if held for reconfirmation
-	// (left unrecorded so it can re-fire; the catch-up block delivers survivors).
-	function deliverAdvice(note: string, severity?: AdvisorSeverity): boolean {
+	function sendNit(note: string, severity: AdvisorSeverity | undefined, finalAnswer: boolean): void {
+		const notes: AdvisorNote[] = [{ note, severity }];
+		const content = formatAdvisoryContent(notes, { stale: true, finalAnswer });
+		pi.sendMessage(
+			{ customType: ADVISORY_TYPE, content, display: true, details: { notes } },
+			{ deliverAs: "steer", triggerTurn: !autoResumeSuppressed },
+		);
+	}
+
+	// The only immediate boundary flush: non-terminal turns drain queued nits.
+	// Concerns/blockers stay in the same queue for review reconfirmation.
+	function flushNits(rt: AdvisorRuntime | undefined): void {
+		if (!rt || handoffInProgress()) return;
+		for (const n of rt.takeNits()) {
+			sendNit(n.note, n.severity, false);
+			adviseTool?.markDelivered(n.note, n.severity);
+		}
+	}
+
+	// Advisor callbacks only enqueue. Delivery policy lives at primary boundaries,
+	// where terminality and reconfirmation state are actually known.
+	function deliverAdvice(note: string, severity?: AdvisorSeverity, sourceRuntime?: AdvisorRuntime): boolean {
 		// Stand down entirely while a handoff is being performed (see comment on
-		// HANDOFF_IN_PROGRESS_KEY). Report it as "delivered" so it isn't held into
-		// the brand-new session.
+		// HANDOFF_IN_PROGRESS_KEY).
 		if (handoffInProgress()) {
 			dbg("handoff in progress, dropping advice", severity, JSON.stringify(note).slice(0, 80));
-			trace({ type: "deliver", severity: severity ?? "nit", note, channel: "nit-now", stale: true, finalAnswerGuidance: false, triggerTurn: false, droppedReason: "handoff" });
-			return true;
+			// False means "not delivered", so AdviseTool does not poison the fresh
+			// session's dedup map with a dropped callback.
+			return false;
 		}
 		// Drop late callbacks the session has moved past: advisor turned off, or a
 		// reset/dispose orphaned the in-flight review (its epoch no longer matches).
-		// Report "delivered" so AdviseTool doesn't keep re-firing it.
-		if (!enabled || (runtime && !runtime.acceptingAdvice)) {
+		const targetRuntime = sourceRuntime ?? runtime;
+		if (!enabled || (sourceRuntime && sourceRuntime !== runtime) || (targetRuntime && !targetRuntime.acceptingAdvice)) {
 			dbg("dropping stale/disabled advice", severity, JSON.stringify(note).slice(0, 80));
-			trace({ type: "deliver", severity: severity ?? "nit", note, channel: "nit-now", stale: true, finalAnswerGuidance: false, triggerTurn: false, droppedReason: enabled ? "stale-epoch" : "disabled" });
-			return true;
-		}
-
-		if (isHighSeverity(severity)) {
-			// Always held: the advisor is seconds behind, so any high-severity advice
-			// is about a state the agent has likely moved past. Reconfirm + the catch-up
-			// block deliver it (against unraced state) only if it still applies.
-			dbg("deliverAdvice hold", severity, JSON.stringify(note).slice(0, 120));
-			runtime?.hold(note, severity);
+			// Especially after reset/replacement, never let an old callback enqueue into
+			// the fresh runtime or poison its cleared dedup map.
 			return false;
 		}
 
-		// A nit whose text matches a held high-severity note is a de-escalation the
-		// prompt forbids; treat it as a reconfirmation (keep the held note at its
-		// severity) instead of shipping a nit and pruning the blocker.
-		if (runtime?.reconfirmIfHeld(note)) {
-			dbg("nit reconfirms a held note; keeping it held", JSON.stringify(note).slice(0, 120));
-			return true;
+		if (targetRuntime) {
+			targetRuntime.enqueueAdvice(note, severity);
+			dbg("queued advice", severity, JSON.stringify(note).slice(0, 120));
+			return false; // AdviseTool records only at the real boundary delivery.
 		}
 
-		// nit: deliver now, tagged as raised about an earlier step. triggerTurn wakes
-		// an idle agent — unless the user just aborted (Escape), in which case we must
-		// not auto-resume the run they stopped.
-		dbg("deliverAdvice nit", JSON.stringify(note).slice(0, 120));
-		const notes: AdvisorNote[] = [{ note, severity }];
-		const content = formatAdvisoryContent(notes, { stale: true, finalAnswer: currentTurnTerminal });
-		const triggerNow = !autoResumeSuppressed;
-		pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes } }, { deliverAs: "steer", triggerTurn: triggerNow });
-		trace({ type: "deliver", severity: severity ?? "nit", note, channel: "nit-now", stale: true, finalAnswerGuidance: currentTurnTerminal, triggerTurn: triggerNow, droppedReason: null });
-		return true;
+		// Hidden no-model test hook only: production advisor callbacks always have the
+		// runtime that created their AdviseTool. Keep idle command testing convenient.
+		if (!isHighSeverity(severity) && turnState !== "running") {
+			sendNit(note, severity, turnState === "ended-terminal");
+			return true;
+		}
+		return false;
 	}
 
 	// ---- steer held survivors into the primary (called by the catch-up block) ----
 	function deliverHeld(notes: AdvisorNote[], opts?: { terminal?: boolean }): void {
 		if (handoffInProgress() || !notes.length) return;
+		// A held note restates iff it is delivered from a terminal turn's catch-up.
+		// turnState was set synchronously at turn_end before the block began.
+		const finalAnswer = turnState === "ended-terminal";
+		if (opts && opts.terminal !== undefined && opts.terminal !== finalAnswer)
+			dbg("deliverHeld: opts.terminal diverged from turnState", opts.terminal, turnState);
 		for (const n of notes) {
 			dbg("deliverHeld", n.severity, JSON.stringify(n.note).slice(0, 120));
-			const content = formatAdvisoryContent([n], { finalAnswer: !!opts?.terminal });
-			const triggerNow = !autoResumeSuppressed;
-			pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes: [n] } }, { deliverAs: "steer", triggerTurn: triggerNow });
-			trace({ type: "deliver", severity: n.severity ?? "nit", note: n.note, channel: "held-survivor", stale: false, finalAnswerGuidance: !!opts?.terminal, triggerTurn: triggerNow, droppedReason: null });
+			const content = formatAdvisoryContent([n], { finalAnswer, stale: !isHighSeverity(n.severity) });
+			pi.sendMessage({ customType: ADVISORY_TYPE, content, display: true, details: { notes: [n] } }, { deliverAs: "steer", triggerTurn: !autoResumeSuppressed });
 			// Record at the real delivery point (onAdvice→false never recorded it), so a
 			// later same-or-lower-severity repeat is deduped.
 			adviseTool?.markDelivered(n.note, n.severity);
+		}
+	}
+
+	// Reviews can finish after a primary turn_end timeout. Reuse the same boundary
+	// policy instead of creating a late-callback delivery path. This synchronous
+	// callback drains before a runTurnBlock waiter resumes; the latter then sees empty.
+	function flushSettledAdvice(outcome: "ok" | "failed"): void {
+		if (outcome !== "ok" || !runtime || handoffInProgress()) return;
+		if (turnState === "ended-terminal") {
+			const notes = runtime.takeAllAdvice();
+			if (notes.length) deliverHeld(notes, { terminal: true });
+		} else if (turnState === "ended-nonterminal") {
+			flushNits(runtime);
 		}
 	}
 
@@ -1251,7 +1365,7 @@ export default function (pi: ExtensionAPI) {
 		pendingUserPrompt = undefined;
 		consecutiveBlocks = 0;
 		autoResumeSuppressed = false;
-		currentTurnTerminal = false;
+		turnState = "ended-nonterminal";
 	}
 
 	// Re-prime for a replaced transcript without tearing down the advisor agent:
@@ -1276,7 +1390,7 @@ export default function (pi: ExtensionAPI) {
 		pendingUserPrompt = undefined;
 		consecutiveBlocks = 0;
 		autoResumeSuppressed = false;
-		currentTurnTerminal = false;
+		turnState = "ended-nonterminal";
 	}
 
 	// ---- build the advisor agent lazily (needs ctx for model/registry/cwd) ----
@@ -1311,19 +1425,25 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (!model) return undefined;
 
-		adviseTool = new AdviseTool(deliverAdvice, trace);
+		let builtRuntime!: AdvisorRuntime;
+		const builtAdviseTool = new AdviseTool((note, severity) => deliverAdvice(note, severity, builtRuntime));
+		adviseTool = builtAdviseTool;
 		const agent = buildAdvisorAgent({
 			cwd: ctx.cwd,
 			model,
 			thinkingLevel,
 			systemPrompt: loadSystemPrompt(ctx.cwd),
 			modelRegistry: ctx.modelRegistry,
-			adviseTool,
+			adviseTool: builtAdviseTool,
 		});
 		// ADVISOR_COMPACT_AT: % of the advisor's context window at which it self-
 		// compacts (clamped 50..95; default 80).
 		const compactAt = Math.min(95, Math.max(50, Number(process.env.ADVISOR_COMPACT_AT) || 80));
-		runtime = new AdvisorRuntime(agent, adviseTool, 1000, dbg, compactAt, trace);
+		builtRuntime = new AdvisorRuntime(agent, builtAdviseTool, 1000, dbg, compactAt, (outcome) => {
+			// A disposed/replaced runtime may settle late; never let it flush the new one.
+			if (runtime === builtRuntime) flushSettledAdvice(outcome);
+		});
+		runtime = builtRuntime;
 		activeModelLabel = `${model.provider}/${model.id}`;
 		builtForCwd = ctx.cwd;
 		_traceModel = activeModelLabel;
@@ -1334,7 +1454,9 @@ export default function (pi: ExtensionAPI) {
 
 	// ---- event wiring ----
 
-	// Capture the user prompt so it rides the next turn delta to the advisor.
+	// User preflight happens before Pi starts streaming, so mark the turn running
+	// here as well as at turn_start. This closes the only real pre-turn window without
+	// consulting isIdle() or maintaining a second terminal flag.
 	pi.on("before_agent_start", (event) => {
 		// /nal bypass: consume pending → active for THIS turn only. If no new
 		// pending was set (normal prompt), clear any stale active so a previous
@@ -1343,40 +1465,42 @@ export default function (pi: ExtensionAPI) {
 		nalBypassActive = nalBypassPending;
 		nalBypassPending = false;
 		if (!enabled) return;
-		// The user is driving a new turn; clear any post-abort auto-resume suppression.
 		autoResumeSuppressed = false;
-		// The agent is now working, not stopped — drop any leftover terminal flag so a
-		// late nit from an earlier still-draining review can't wrongly claim the user
-		// already has a final answer. (Re-set accurately at this turn's turn_end.)
-		currentTurnTerminal = false;
-		// /nal: skip ONLY the prompt capture for this turn. The resets above stay
-		// unconditional on the enabled path: a prior turn's async review may still
-		// be draining and its late deliverAdvice nit reads those flags.
-		if (nalBypassActive) return;
+		turnState = "running";
 		pendingUserPrompt = event.prompt;
+	});
+
+	// Fires for every assistant turn, including advisory-triggered runs and same-run
+	// continuations. Every real turn_start is paired with turn_end (also on failure).
+	pi.on("turn_start", () => {
+		if (!enabled) return;
+		turnState = "running";
 	});
 
 	// One delta per primary turn (assistant message + its tool results). After
 	// pushing, run the catch-up block: this hook is awaited by the agent loop, so
 	// awaiting here stalls the primary's next step until the advisor catches up.
 	pi.on("turn_end", async (event, ctx) => {
-		// Test seam: skip live model review (keeps the /advisor test delivery path) so
-		// nit delivery can be tested in the pi harness without the advisor model.
-		if (!enabled || process.env.ADVISOR_NO_REVIEW || nalBypassActive) return;
+		if (!enabled) return;
 
-		// Record terminality BEFORE any await: a nit from an EARLIER, still-draining
-		// review can fire its deliverAdvice callback during the ensureRuntime() await
-		// below, and it reads this flag — so it must already reflect the just-ended
-		// turn. Semantics: "the primary is now stopped, having returned a final answer"
-		// (set true on a terminal turn, false otherwise; cleared when the user drives a
-		// new turn). Used so advice that wakes the stopped agent appends the
-		// self-contained-final-answer guidance.
+		// This is the authoritative boundary: Pi has finalized the assistant message,
+		// and any steer observed during `running` will be inserted immediately after it.
+		// Set state before any await so concurrent advisor callbacks see the result.
 		const terminal = isTerminalTurn(event.message as any);
-		currentTurnTerminal = terminal;
+		turnState = terminal ? "ended-terminal" : "ended-nonterminal";
+
+		// Test seam: skip live model review. The hidden command delivers directly when
+		// no runtime exists, so no queue work is needed here.
+		if (process.env.ADVISOR_NO_REVIEW) return;
 
 		const rt = await ensureRuntime(ctx as any);
-		dbg("turn_end", "enabled=", enabled, "runtime=", !!rt, "model=", activeModelLabel);
+		dbg("turn_end", "state=", turnState, "enabled=", enabled, "runtime=", !!rt, "model=", activeModelLabel);
 		if (!rt) return;
+
+		// At a non-terminal boundary, queued nits preserve their low-latency behavior.
+		// At a terminal boundary they remain in the SAME queue and ride the final
+		// review's reconfirmation preamble alongside concerns/blockers.
+		if (!terminal) flushNits(rt);
 
 		const delta = formatTurnDelta({
 			userPrompt: pendingUserPrompt,
@@ -1388,6 +1512,7 @@ export default function (pi: ExtensionAPI) {
 
 		// Don't block during a handoff teardown (we'd stall the replacement).
 		if (handoffInProgress()) return;
+		updateStatus(ctx);
 		consecutiveBlocks = await runTurnBlock({
 			terminal,
 			runtime: rt,
@@ -1406,47 +1531,20 @@ export default function (pi: ExtensionAPI) {
 		// If the user aborted (Escape) around the block, suppress auto-resume so a late
 		// advisor callback from the still-running review can't restart the stopped run.
 		if ((ctx as any).signal?.aborted) autoResumeSuppressed = true;
+		// Refresh the footer cost after the advisor caught up (review cost is now in).
+		updateStatus(ctx);
 	});
 
 	// Re-prime the advisor when the primary transcript is rewritten.
-	pi.on("session_compact", () => runtime?.reset());
+	pi.on("session_compact", (_event, ctx) => {
+		runtime?.reset();
+		updateStatus(ctx);
+	});
 	pi.on("session_start", (event, ctx) => {
-		// Merge trace config from modes.json (env vars take precedence).
-		loadAdvisorTraceConfig((ctx as any).cwd ?? process.cwd());
-		// Load per-session advisor state (on/off).
-		try {
-			const sf = (ctx as any).sessionManager?.getSessionFile?.();
-			if (sf) {
-				_sessionFile = sf;
-				// Migration: if per-session file absent but legacy global file says disabled, inherit it.
-				const stateFile = resolveStateFileFromSession(sf);
-				if (!fs.existsSync(stateFile)) {
-					try {
-						const legacy = JSON.parse(fs.readFileSync(LEGACY_STATE_FILE(), "utf8")).enabled;
-						if (legacy === false) {
-							saveEnabled(false, sf);
-							enabled = false;
-						} else {
-							enabled = loadEnabled(sf);
-						}
-					} catch {
-						enabled = loadEnabled(sf);
-					}
-				} else {
-					enabled = loadEnabled(sf);
-				}
-			}
-		} catch {}
-		// Always refresh the trace file path on startup so the first session gets it.
-		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE) {
-			try {
-				const sf = (ctx as any).sessionManager?.getSessionFile?.();
-				if (sf) _traceFile = resolveTraceFileFromSession(sf);
-			} catch {}
-		}
 		// new/resume/fork replace history; a plain startup/reload keeps it.
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			resetAdvisorState(ctx as any);
+			resetAdvisorState();
+			updateStatus(ctx);
 		}
 	});
 
@@ -1454,21 +1552,9 @@ export default function (pi: ExtensionAPI) {
 	// (low-level sessionManager.newSession()), so reset off this explicit signal.
 	pi.events.on(HANDOFF_SESSION_REPLACED_CHANNEL, () => resetAdvisorState());
 
-	// @lat: [[extensions/nal-extension#Nal Extension#Advisor Bypass Hook]]
-	// /nal: receive the bypass signal from the nal extension (shared event bus).
-	pi.events.on("nal:bypass", () => {
-		nalBypassPending = true;
-	});
-
 	pi.on("session_shutdown", (_event, ctx) => {
-		// Capture final session file path before teardown clears state.
-		if (TRACE_ENABLED && !TRACE_FILE_OVERRIDE) {
-			try {
-				const sf = (ctx as any).sessionManager?.getSessionFile?.();
-				if (sf) _traceFile = resolveTraceFileFromSession(sf);
-			} catch {}
-		}
 		teardown();
+		(ctx as { ui?: { setStatus?: (k: string, t: string | undefined) => void } }).ui?.setStatus?.(STATUS_KEY, undefined);
 	});
 
 	// ---- advisory card rendering ----
@@ -1494,6 +1580,7 @@ export default function (pi: ExtensionAPI) {
 				const state = enabled ? "enabled" : "disabled";
 				if (!enabled) {
 					ctx.ui.notify(`advisor ${state}`, "info");
+					updateStatus(ctx);
 					return;
 				}
 				const rt = await ensureRuntime(ctx as any);
@@ -1501,6 +1588,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(`advisor enabled but no advisor model is available`, "warning");
 					return;
 				}
+				updateStatus(ctx);
 				const u = rt.usage;
 				const ctxStr = u.contextPercent !== null ? `${u.contextPercent}% (${u.contextTokens} tok)` : `${u.contextTokens} tok`;
 				ctx.ui.notify(
@@ -1515,6 +1603,7 @@ export default function (pi: ExtensionAPI) {
 				enabled = true;
 				saveEnabled(true, _sessionFile);
 				const rt = await ensureRuntime(ctx as any);
+				updateStatus(ctx);
 				ctx.ui.notify(rt ? `advisor on — ${activeModelLabel}` : `advisor on, but no advisor model available`, rt ? "info" : "warning");
 				return;
 			}
@@ -1522,20 +1611,22 @@ export default function (pi: ExtensionAPI) {
 				enabled = false;
 				saveEnabled(false, _sessionFile);
 				teardown();
+				updateStatus(ctx);
 				ctx.ui.notify("advisor off", "info");
 				return;
 			}
 
-			// Hidden test hook: `/advisor test <nit|concern|blocker> <note>` drives the
-			// real deliverAdvice routing without depending on the advisor model's
-			// severity choice. Used by the RPC delivery tests.
+			// Hidden test hook. An idle nit delivers directly so it remains useful even
+			// before the runtime's first review; running/high-severity cases use the queue.
 			if (arg.startsWith("test")) {
 				const parsed = parseAdvisorTestArgs(args);
 				if (!parsed) {
 					ctx.ui.notify("usage: /advisor test <nit|concern|blocker> <note>", "warning");
 					return;
 				}
-				deliverAdvice(parsed.note, parsed.severity);
+				if (parsed.severity === "nit" && turnState !== "running")
+					sendNit(parsed.note, parsed.severity, turnState === "ended-terminal");
+				else deliverAdvice(parsed.note, parsed.severity);
 				return;
 			}
 

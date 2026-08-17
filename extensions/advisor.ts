@@ -373,6 +373,7 @@ function renderArgValue(v: unknown, indent: string, depth: number): string {
 	return entries.map(([k, val]) => `\n${indent}${k}:${renderArgValue(val, childIndent, depth + 1)}`).join("");
 }
 
+// @lat: [[lat#pi-omplike-advisor#Structured Content Blocks]]
 function renderToolArgs(args: Record<string, unknown> | undefined): string {
 	if (!args || typeof args !== "object") return "";
 	const entries = Object.entries(args);
@@ -909,6 +910,7 @@ const ADVISORY_TYPE = "advisory";
 // sorts after "permissions"/"provider-system-prompt" but before "sub-bar", so
 // Advisor shows as a middle segment. Change this to reposition it (e.g.
 // "a-advisor" for leftmost).
+// @lat: [[lat#pi-omplike-advisor#Statusbar Cost Display]]
 const STATUS_KEY = "q-advisor";
 const DEBUG = !!process.env.ADVISOR_DEBUG;
 const dbg = (...a: unknown[]) => {

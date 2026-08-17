@@ -169,6 +169,24 @@ All env vars are read once at module load. Trace can also be configured via `mod
 | `ADVISOR_TRACE_FILE` | — | Override trace file path |
 | `ADVISOR_TRACE_LEVEL` | 1 | Reserved; 2 = extended fields |
 
+## Statusbar Cost Display
+
+The advisor renders live per-session cost in the terminal footer via `ui.setStatus`. The value updates at every turn boundary (catch-up block entry and exit) and at session lifecycle events (start, compact, shutdown).
+
+[[extensions/advisor.ts#STATUS_KEY]] — the status key (`q-advisor`). pi sorts extension statuses alphabetically by key; `q` places the advisor segment after `permissions`/`provider-system-prompt` but before `sub-bar`, yielding a middle position with a leading `│` divider drawn by the status text itself (no trailing bar, to avoid doubling with the sub-bar's own leading divider).
+
+updateStatus — closure that writes `│ Advisor: $N` using `runtime.usage.cost`. Clears the slot when the advisor is off or torn down. Refreshed at: `turn_end` block entry/exit, `session_compact`, `session_start` (new/resume/fork), and `session_shutdown`.
+
+## Structured Content Blocks
+
+`formatTurnDelta` returns `TextContent[]` instead of a pre-escaped markdown string, preserving real newlines in multiline tool arguments so the advisor receives verbatim content.
+
+Previously, `JSON.stringify`-ing a bash heredoc or multiline write body escaped every genuine newline into the literal 2-character sequence `\n`, breaking the advisor's parser.
+
+[[extensions/advisor.ts#renderToolArgs]] renders tool-call arguments verbatim: strings ride as-is with real newlines, the `edits` array shows raw oldText/newText blocks for failed edits, and other values fall back to `safeJson`. Successful edits are still suppressed in favor of the result diff.
+
+[[extensions/advisor.ts#formatTurnDelta]] — exported, returns `TextContent[]`. `buildReviewMessages` assembles a batch of user messages (one per primary turn delta) passed to `agent.prompt(messages)`, keeping each block distinct on the wire.
+
 ## Tracker
 
 Metadata files managed by automation. See [[last-commit]] for the last reviewed commit.

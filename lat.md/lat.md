@@ -16,6 +16,19 @@ The `enabled` closure variable is set to `true` at registration and overridden a
 
 `_sessionFile` is a module-level var set at `session_start` (and refreshed in `resetAdvisorState`) so `/advisor on|off` can persist to the correct per-session path. Sessions without a `sessionManager` default to enabled and can toggle in-memory only (no persistence).
 
+## /nal Bypass
+
+The user-level `/nal <prompt>` command (`~/.pi/agent/extensions/nal.ts`) skips the advisor review for a single turn by emitting `nal:bypass` on the shared `pi.events` bus.
+
+The nal extension emits `nal:bypass`, then re-sends the prompt as a follow-up user message. advisor.ts listens and drives a two-phase flag: `nalBypassPending` (set by the listener) → `nalBypassActive` (consumed at `before_agent_start`, BEFORE the `!enabled` check so it never dangles while disabled). Consumption happens on every prompt, so a bypass can never leak into a later normal turn, and the streaming case is handled: an in-flight turn still reads `nalBypassActive === false` and is reviewed normally; only the follow-up `/nal` turn consumes the pending flag.
+
+When active:
+
+- `before_agent_start` skips ONLY the `pendingUserPrompt` capture; the `autoResumeSuppressed`/`turnState = "running"` resets stay unconditional so a still-draining prior review's boundary-flush path reads fresh flags.
+- `turn_end` early-returns before recording terminality: no delta push, no nit flush, no catch-up block. `turnState` stays `"running"` so a late-settling review can't deliver into the bypassed turn's wake either.
+
+Inert without the nal extension: the listener never fires, the flags stay false, behavior is unchanged. Subagents are separate processes and are NOT bypassed. The nal extension's own docs live in the user-level lat.md (`~/.pi/lat.md/extensions/nal-extension.md`).
+
 ## Delivery Model
 
 Advice is emitted at three severities with different delivery semantics.
@@ -23,11 +36,21 @@ Advice is emitted at three severities with different delivery semantics.
 - **nit** — delivered immediately via `steer` + `triggerTurn`, tagged as raised about an earlier step.
 - **concern / blocker** — always held on first emission, never steered immediately. Reconfirmed on the next review; survivors delivered by the catch-up block.
 
-When advice is delivered on a terminal (stop) turn, steering it back wakes the agent for a follow-up turn. [[extensions/advisor.ts#formatAdvisoryContent]] appends `finalAnswer` guidance telling the agent to respond with a fresh, self-contained final answer rather than a terse follow-up. The extension tracks `currentTurnTerminal` each `turn_end`, applying it to both the nit path (`deliverAdvice`) and the held-survivor path (`deliverHeld`).
+When advice is delivered on a terminal (stop) turn, steering it back wakes the agent for a follow-up turn. [[extensions/advisor.ts#formatAdvisoryContent]] appends `finalAnswer` guidance telling the agent to respond with a fresh, self-contained final answer rather than a terse follow-up. The extension tracks `turnState` each `turn_end` (`ended-terminal` vs `ended-nonterminal`), applying it to both the nit path (`deliverAdvice`) and the held-survivor path (`deliverHeld`).
+
+### Pending-input inhibition
+
+Before steering advice in, the delivery layer consults `ctx.hasPendingMessages()` (steering + follow-up queues). Pending input means the loop continues after `turn_end`: the turn is not terminal and advice would land as noise behind that input.
+
+The pending input may be typed by the user or steered by an extension/transport such as matrix-bridge — the probe is a conservative inhibition, not proof of human authorship. It cannot self-inhibit: advisory custom messages go straight to `agent.steer()` and never enter the session queues.
+
+When detected: the nit flush is skipped, held survivors are requeued via `requeueAdvice` (not marked reconfirmed), the catch-up block is skipped entirely, and the `consecutiveBlocks` backoff streak resets (the turn did not block). The probe is refreshed each `turn_end` and stored in the factory closure so late settle callbacks (no ctx) consult the same value; checks happen as late as possible (`flushNits`, `deliverHeld`) to catch input queued during a block-until-settled. The next boundary's delta carries the pending input, so reconfirmation sees the user's correction.
+
+Regression coverage: `advisor.test.mjs` layer 1c drives the real factory (mock `pi` surface) with a stub `hasPendingMessages` ctx. Tests seed the shared queue through the factory's per-instance return value `getRuntimeForTest()` — `deliverAdvice` rejects seeds into an idle runtime by design (`acceptingAdvice` is false until the first review), so tests use `requeueAdvice`. A per-instance seam is required because a module-level one crosses instances when several factories coexist.
 
 ### Terminal-flag race fix
 
-Fixed a race where late nit callbacks read stale `currentTurnTerminal` because the flag was set after an async gap. The fix moves the assignment before the await and clears it on new user turns.
+Fixed a race where late nit callbacks read stale terminality (the `turnState` flag) because the assignment happened after an async gap. The fix moves the assignment before the await and resets it on new user turns.
 
 ## AdviseTool
 
@@ -45,7 +68,7 @@ Drives the advisor agent off primary turn deltas, serialized via `#busy`. Self-c
 
 ## Catch-up Block
 
-`runTurnBlock()` stalls the primary's next step while the advisor catches up. Accepts optional `trace` callback for `block` events.
+`runTurnBlock()` stalls the primary's next step while the advisor catches up. Accepts optional `trace` callback for `block` events. Skipped entirely when pending input is detected at `turn_end` — see [[lat#pi-omplike-advisor#Delivery Model#Pending-input inhibition]].
 
 [[extensions/advisor.ts#runTurnBlock]] — exported function, testable in isolation.
 - Passes `terminal` flag through to `deliverHeld` on both the settled and timeout (best-effort) paths, enabling `finalAnswer` guidance when waking a stopped agent.

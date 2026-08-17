@@ -40,6 +40,15 @@
  * the advisor settles, surviving held notes are steered in against the now-unraced
  * state. This is a deliberate throttle (omp's syncBacklog idea).
  *
+ * Pending-input inhibition: before steering anything in, the boundary checks
+ * `ctx.hasPendingMessages()` (session steering + follow-up queues). Queued input
+ * — typed by the user or steered by an extension/transport — means the loop
+ * continues right after our handler, so a "terminal" turn is not terminal and any
+ * advisory would land as noise immediately behind that input. When detected, the
+ * nit flush is skipped, held notes are requeued (never delivered), the catch-up
+ * block is skipped entirely, and the backoff streak resets. Advisory custom
+ * messages never enter the session queues, so the probe cannot self-inhibit.
+ *
  * An optional WATCHDOG.md in the cwd is appended to the advisor's system prompt
  * (advisor-only guidance: review priorities, project traps).
  */
@@ -117,6 +126,8 @@ export function isTerminalTurn(message: { content?: ReadonlyArray<{ type: string
 /** Structural slice of AdvisorRuntime the catch-up block needs (so it's testable). */
 export interface TurnBlockRuntime {
 	readonly hasHighPriority: boolean;
+	/** Queue non-empty at any severity (nit or high); reported in block traces. */
+	readonly hasHeld: boolean;
 	takeAllAdvice(): AdvisorNote[];
 	requeueAdvice(note: string, severity?: AdvisorSeverity): void;
 	waitUntilSettled(timeoutMs: number, signal?: AbortSignal): Promise<"settled" | "timeout" | "aborted" | "failed">;
@@ -240,7 +251,10 @@ export class AdviseTool {
 	#delivered = new Map<string, number>();
 
 	// onAdvice returns true if delivered, false if queued or dropped.
-	constructor(private readonly onAdvice: (note: string, severity?: AdvisorSeverity) => boolean) {}
+	constructor(
+		private readonly onAdvice: (note: string, severity?: AdvisorSeverity) => boolean,
+		private readonly onTrace?: (payload: Record<string, unknown>) => void,
+	) {}
 
 	resetDelivered(): void {
 		this.#delivered.clear();
@@ -535,6 +549,7 @@ export class AdvisorRuntime {
 		private readonly onDebug?: (...a: unknown[]) => void,
 		compactAtPercent = 80,
 		private readonly onSettled?: (outcome: "ok" | "failed") => void,
+		private readonly onTrace?: (payload: Record<string, unknown>) => void,
 	) {
 		this.compactAtPercent = compactAtPercent;
 	}
@@ -579,6 +594,11 @@ export class AdvisorRuntime {
 	/** Whether the shared queue contains anything worth blocking a mid-run turn for. */
 	get hasHighPriority(): boolean {
 		return this.#advice.some((n) => isHighSeverity(n.severity));
+	}
+
+	/** Whether the shared queue holds any advice at all (nit or high-severity). */
+	get hasHeld(): boolean {
+		return this.#advice.length > 0;
 	}
 
 	#upsertAdvice(note: string, severity?: AdvisorSeverity): void {
@@ -687,6 +707,12 @@ export class AdvisorRuntime {
 		const window = (this.agent.state.model as { contextWindow?: number } | undefined)?.contextWindow;
 		const contextPercent = window ? Math.round((contextTokens / window) * 100) : null;
 		return { input, output, cost, contextTokens, contextPercent };
+	}
+
+	/** Serializable usage snapshot for trace events. */
+	#usageSnapshot(): Record<string, unknown> {
+		const u = this.usage;
+		return { input: u.input, output: u.output, cost: u.cost, ctxTok: u.contextTokens, ctxPct: u.contextPercent };
 	}
 
 	/** Queue a rendered primary-turn delta (markdown string) for review. */
@@ -813,7 +839,7 @@ export class AdvisorRuntime {
 					}
 					if (stale) {
 						this.#reraised = undefined;
-						this.onTrace?.({ type: "review", outcome: "stale", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#held.length, stopReason: null, failures: this.#failures, usage: this.#usageSnapshot(), response: last ? extractResponseText(last) : null });
+						this.onTrace?.({ type: "review", outcome: "stale", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#advice.length, stopReason: null, failures: this.#failures, usage: this.#usageSnapshot(), response: last ? extractResponseText(last) : null });
 						continue;
 					}
 					if (last?.stopReason === "error" || last?.stopReason === "aborted" || last?.stopReason === "length") {
@@ -834,7 +860,7 @@ export class AdvisorRuntime {
 						this.#lastOutcome = "ok";
 						this.#failures = 0;
 						this.onDebug?.("advisor turn done, stop=", last?.stopReason);
-						this.onTrace?.({ type: "review", outcome: "ok", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#held.length, stopReason: last?.stopReason ?? null, failures: 0, usage: this.#usageSnapshot(), response: last ? extractResponseText(last) : null });
+						this.onTrace?.({ type: "review", outcome: "ok", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#advice.length, stopReason: last?.stopReason ?? null, failures: 0, usage: this.#usageSnapshot(), response: last ? extractResponseText(last) : null });
 					}
 					this.#reraised = undefined;
 				} catch (e) {
@@ -852,7 +878,7 @@ export class AdvisorRuntime {
 						// reports it (don't deliver held notes as if confirmed).
 						this.#failures = 0;
 						this.#lastOutcome = "failed";
-						this.onTrace?.({ type: "review", outcome: "failed", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#held.length, stopReason: "error", failures: 3, usage: this.#usageSnapshot(), response: null });
+						this.onTrace?.({ type: "review", outcome: "failed", turnsInBatch: turns, heldBefore: offered.length, heldAfter: this.#advice.length, stopReason: "error", failures: 3, usage: this.#usageSnapshot(), response: null });
 					} else {
 						this.#pending.unshift(...batch);
 						this.#backlog += turns;
@@ -1242,6 +1268,12 @@ export default function (pi: ExtensionAPI) {
 	// One source of truth for which primary boundary a queue flush belongs to.
 	let turnState: PrimaryTurnState = "ended-nonterminal";
 
+	// Pending-input probe, refreshed from the event ctx at every turn_end (late
+	// advisor settle callbacks have no ctx and consult this stored probe). True
+	// while user or extension/transport input sits in the session's
+	// steering/follow-up queues.
+	let hasPendingInput: () => boolean = () => false;
+
 	// ---- statusbar: minimalistic per-session advisor cost ----
 	// Reflects the live advisor lifetime cost (rt.usage.cost) in the footer status
 	// bar as `│ Advisor: $N`. Cleared when the advisor is off or torn down.
@@ -1268,6 +1300,38 @@ export default function (pi: ExtensionAPI) {
 		ui.setStatus(STATUS_KEY, `${bar} Advisor: $${runtime.usage.cost.toFixed(2)}`);
 	}
 
+	// @lat: [[lat#pi-omplike-advisor#Delivery Model#Pending-input inhibition]]
+	// Refresh the stored probe from an event ctx. hasPendingMessages counts the
+	// session queues fed by the editor AND by any extension/transport steering
+	// or following up (e.g. matrix-bridge) — it does not prove a human typed
+	// something. That is fine: any pending input means the loop continues, so
+	// advice delivery waits for the next real boundary.
+	function refreshPendingInputProbe(ctx: unknown): void {
+		const probe = (ctx as { hasPendingMessages?: unknown })?.hasPendingMessages;
+		hasPendingInput =
+			typeof probe === "function"
+				? () => {
+						try {
+							return !!(probe as () => boolean)();
+						} catch {
+							return false;
+						}
+					}
+				: () => false;
+	}
+
+	// Conservative inhibition check, consulted as late as possible before
+	// steering advice in: queued input drains right after our turn_end handler,
+	// so our steer would land immediately behind it in the same batch — and a
+	// "terminal" turn with pending input is not terminal at all.
+	function pendingInput(): boolean {
+		try {
+			return hasPendingInput();
+		} catch {
+			return false;
+		}
+	}
+
 	// ---- advice delivery into the primary session ----
 	function sendNit(note: string, severity: AdvisorSeverity | undefined, finalAnswer: boolean): void {
 		const notes: AdvisorNote[] = [{ note, severity }];
@@ -1282,6 +1346,11 @@ export default function (pi: ExtensionAPI) {
 	// Concerns/blockers stay in the same queue for review reconfirmation.
 	function flushNits(rt: AdvisorRuntime | undefined): void {
 		if (!rt || handoffInProgress()) return;
+		// Queued input drains right after this boundary; nits ride the next one.
+		if (pendingInput()) {
+			dbg("flushNits inhibited: pending input");
+			return;
+		}
 		for (const n of rt.takeNits()) {
 			sendNit(n.note, n.severity, false);
 			adviseTool?.markDelivered(n.note, n.severity);
@@ -1327,6 +1396,14 @@ export default function (pi: ExtensionAPI) {
 	// ---- steer held survivors into the primary (called by the catch-up block) ----
 	function deliverHeld(notes: AdvisorNote[], opts?: { terminal?: boolean }): void {
 		if (handoffInProgress() || !notes.length) return;
+		if (pendingInput()) {
+			dbg("deliverHeld inhibited: pending input", notes.length);
+			// Put survivors back WITHOUT faking a reconfirmation: the next
+			// boundary's delta carries the pending input, so reconfirmation
+			// re-evaluates them with that context.
+			for (const n of notes) runtime?.requeueAdvice(n.note, n.severity);
+			return;
+		}
 		// A held note restates iff it is delivered from a terminal turn's catch-up.
 		// turnState was set synchronously at turn_end before the block began.
 		const finalAnswer = turnState === "ended-terminal";
@@ -1391,6 +1468,7 @@ export default function (pi: ExtensionAPI) {
 		consecutiveBlocks = 0;
 		autoResumeSuppressed = false;
 		turnState = "ended-nonterminal";
+		hasPendingInput = () => false;
 	}
 
 	// ---- build the advisor agent lazily (needs ctx for model/registry/cwd) ----
@@ -1399,6 +1477,16 @@ export default function (pi: ExtensionAPI) {
 		modelRegistry: any;
 		model: any;
 	}): Promise<AdvisorRuntime | undefined> {
+		// Resolve the trace file + per-session state from the CURRENT session manager.
+		// Runs on every turn_end (initial session included), so unlike the
+		// session_start-only path this also covers the first session of a process.
+		try {
+			const sf = (ctx as any).sessionManager?.getSessionFile?.();
+			if (sf) {
+				_sessionFile = sf;
+				_traceFile = resolveTraceFileFromSession(sf);
+			}
+		} catch {}
 		// Merge trace config from modes.json (env vars take precedence).
 		loadAdvisorTraceConfig(ctx.cwd);
 
@@ -1426,7 +1514,10 @@ export default function (pi: ExtensionAPI) {
 		if (!model) return undefined;
 
 		let builtRuntime!: AdvisorRuntime;
-		const builtAdviseTool = new AdviseTool((note, severity) => deliverAdvice(note, severity, builtRuntime));
+		const builtAdviseTool = new AdviseTool(
+			(note, severity) => deliverAdvice(note, severity, builtRuntime),
+			trace,
+		);
 		adviseTool = builtAdviseTool;
 		const agent = buildAdvisorAgent({
 			cwd: ctx.cwd,
@@ -1439,10 +1530,18 @@ export default function (pi: ExtensionAPI) {
 		// ADVISOR_COMPACT_AT: % of the advisor's context window at which it self-
 		// compacts (clamped 50..95; default 80).
 		const compactAt = Math.min(95, Math.max(50, Number(process.env.ADVISOR_COMPACT_AT) || 80));
-		builtRuntime = new AdvisorRuntime(agent, builtAdviseTool, 1000, dbg, compactAt, (outcome) => {
-			// A disposed/replaced runtime may settle late; never let it flush the new one.
-			if (runtime === builtRuntime) flushSettledAdvice(outcome);
-		});
+		builtRuntime = new AdvisorRuntime(
+			agent,
+			builtAdviseTool,
+			1000,
+			dbg,
+			compactAt,
+			(outcome) => {
+				// A disposed/replaced runtime may settle late; never let it flush the new one.
+				if (runtime === builtRuntime) flushSettledAdvice(outcome);
+			},
+			trace,
+		);
 		runtime = builtRuntime;
 		activeModelLabel = `${model.provider}/${model.id}`;
 		builtForCwd = ctx.cwd;
@@ -1467,6 +1566,10 @@ export default function (pi: ExtensionAPI) {
 		if (!enabled) return;
 		autoResumeSuppressed = false;
 		turnState = "running";
+		// /nal: skip ONLY the prompt capture for this turn. The resets above stay
+		// unconditional on the enabled path: a prior turn's async review may still
+		// be draining and its boundary-flush path reads those flags.
+		if (nalBypassActive) return;
 		pendingUserPrompt = event.prompt;
 	});
 
@@ -1481,7 +1584,14 @@ export default function (pi: ExtensionAPI) {
 	// pushing, run the catch-up block: this hook is awaited by the agent loop, so
 	// awaiting here stalls the primary's next step until the advisor catches up.
 	pi.on("turn_end", async (event, ctx) => {
-		if (!enabled) return;
+		// /nal: the whole turn is bypassed — no delta push, no nit flush, no catch-up
+		// block. turnState intentionally stays "running" so a late-settling review
+		// can't deliver into the bypassed turn's wake either.
+		if (!enabled || nalBypassActive) return;
+
+		// Refresh the pending-input probe even on the early returns below, so a
+		// late settle callback consults a current value.
+		refreshPendingInputProbe(ctx);
 
 		// This is the authoritative boundary: Pi has finalized the assistant message,
 		// and any steer observed during `running` will be inserted immediately after it.
@@ -1513,6 +1623,16 @@ export default function (pi: ExtensionAPI) {
 		// Don't block during a handoff teardown (we'd stall the replacement).
 		if (handoffInProgress()) return;
 		updateStatus(ctx);
+		// Queued user/extension input means this boundary is not real: the loop
+		// continues with that input right after this handler returns. Skip the
+		// catch-up block entirely — held notes ride the next boundary, whose delta
+		// carries the pending input so reconfirmation sees it — and reset the
+		// backoff streak since this turn did not block.
+		if (pendingInput()) {
+			dbg("turn_end: pending input, skipping catch-up block", terminal ? "terminal" : "non-terminal");
+			consecutiveBlocks = 0;
+			return;
+		}
 		consecutiveBlocks = await runTurnBlock({
 			terminal,
 			runtime: rt,
@@ -1543,7 +1663,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (event, ctx) => {
 		// new/resume/fork replace history; a plain startup/reload keeps it.
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			resetAdvisorState();
+			// Pass ctx so resetAdvisorState can resolve _traceFile + per-session state
+			// via ctx.sessionManager.getSessionFile(). Without it the trace writer and
+			// the on/off state file stay unresolved and writes silently no-op.
+			resetAdvisorState({ sessionManager: (ctx as any)?.sessionManager });
 			updateStatus(ctx);
 		}
 	});
@@ -1551,6 +1674,12 @@ export default function (pi: ExtensionAPI) {
 	// Tool-path handoff replaces the transcript without a session_start event
 	// (low-level sessionManager.newSession()), so reset off this explicit signal.
 	pi.events.on(HANDOFF_SESSION_REPLACED_CHANNEL, () => resetAdvisorState());
+
+	// @lat: [[lat#pi-omplike-advisor#/nal Bypass]]
+	// /nal: receive the bypass signal from the nal extension (shared event bus).
+	pi.events.on("nal:bypass", () => {
+		nalBypassPending = true;
+	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		teardown();
@@ -1651,6 +1780,12 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("usage: /advisor [on|off|status|log]", "warning");
 		},
 	});
+
+	// Test seam: per-instance access to THIS factory's runtime, so boundary tests
+	// seed the shared queue of the same instance they drive (a module-level seam
+	// crosses instances when multiple factories coexist). deliverAdvice rejects
+	// seeds into an idle runtime by design; tests use rt.requeueAdvice() instead.
+	return { getRuntimeForTest: () => runtime };
 }
 
 // ===========================================================================

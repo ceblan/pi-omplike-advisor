@@ -481,6 +481,9 @@ function stubRuntime({ held = [], settleResult = "settled" } = {}) {
 		get hasHighPriority() {
 			return this._held.some((n) => n.severity === "concern" || n.severity === "blocker");
 		},
+		get hasHeld() {
+			return this._held.length > 0;
+		},
 		takeAllAdvice() {
 			return this._held.splice(0);
 		},
@@ -1399,6 +1402,103 @@ test("runtime queue: re-raising advice at higher severity escalates it", () => {
 	rt.enqueueAdvice("x", "blocker");
 	rt.enqueueAdvice("x", "concern");
 	assert.equal(rt.takeAllAdvice()[0].severity, "blocker");
+});
+
+// ===========================================================================
+// 1c. turn_end boundary inhibition — real extension factory + mock pi surface
+// ===========================================================================
+// Drives the REAL registered handlers (not a mirror) with a stub ctx whose
+// hasPendingMessages() reports queued user/extension input. The advisor model
+// can never stream here (unknown provider → getApiKey throws), so pushed
+// reviews fail in the background after ~3x1s retries; the boundary assertions
+// either complete before that matters (fast paths) or deliberately ride the
+// "failed" settle (conservation control).
+
+function buildBoundary() {
+	const handlers = {};
+	const sent = [];
+	let advisorCommand;
+	const pi = {
+		on: (name, fn) => {
+			handlers[name] = fn;
+		},
+		events: { on: () => {} },
+		registerMessageRenderer: () => {},
+		registerCommand: (name, spec) => {
+			if (name === "advisor") advisorCommand = spec.handler;
+		},
+		sendMessage: (...args) => sent.push(args),
+	};
+	const handle = A.default(pi);
+	const model = { provider: "test", id: "fake", reasoning: false };
+	const state = { pending: false };
+	const ctx = {
+		cwd: mkdtempSync(join(tmpdir(), "advisor-boundary-")),
+		model,
+		modelRegistry: { find: () => model, getApiKeyForProvider: () => undefined },
+		ui: { notify: () => {} },
+		hasPendingMessages: () => state.pending,
+	};
+	const terminalMsg = { role: "assistant", content: [{ type: "text", text: "final answer" }], stopReason: "stop", usage: {} };
+	const toolMsg = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } }],
+		stopReason: "toolUse",
+		usage: {},
+	};
+	return {
+		handlers,
+		sent,
+		state,
+		ctx,
+		terminalMsg,
+		toolMsg,
+		// /advisor status builds the runtime without pushing a review delta.
+		build: () => advisorCommand("status", ctx),
+		// Per-instance runtime seam (see the factory's return value).
+		rt: () => handle.getRuntimeForTest(),
+	};
+}
+
+test("turn_end: queued nit is NOT flushed at a non-terminal boundary while input is pending", async () => {
+	const h = buildBoundary();
+	await h.build();
+	// Seed the shared queue directly: deliverAdvice rejects seeds into an idle
+	// runtime by design (acceptingAdvice=false before the first review).
+	h.rt().requeueAdvice("pending-boundary-nit", "nit");
+	h.state.pending = true;
+	const t0 = Date.now();
+	await h.handlers.turn_end({ message: h.toolMsg, toolResults: [] }, h.ctx);
+	assert.ok(Date.now() - t0 < 1500, "no catch-up block while input is pending");
+	assert.equal(h.sent.length, 0, "nit stays queued while input is pending");
+	// Control: the next boundary without pending input flushes the SAME nit —
+	// it was conserved in the shared queue, not dropped.
+	h.state.pending = false;
+	await h.handlers.turn_end({ message: h.toolMsg, toolResults: [] }, h.ctx);
+	assert.equal(h.sent.length, 1, "conserved nit flushes at the next clean boundary");
+	const [msg, opts] = h.sent[0];
+	assert.equal(msg.customType, "advisory");
+	assert.ok(JSON.stringify(msg).includes("pending-boundary-nit"));
+	assert.equal(opts.deliverAs, "steer");
+});
+
+test("turn_end: terminal boundary with pending input neither blocks nor delivers; held concern survives", async () => {
+	const h = buildBoundary();
+	await h.build();
+	h.rt().requeueAdvice("HELDCONCERN do not ship", "concern");
+	h.state.pending = true;
+	const t0 = Date.now();
+	await h.handlers.turn_end({ message: h.terminalMsg, toolResults: [] }, h.ctx);
+	const inhibitedMs = Date.now() - t0;
+	assert.ok(inhibitedMs < 1500, `terminal catch-up block skipped while input pending (took ${inhibitedMs}ms)`);
+	assert.equal(h.sent.length, 0, "held concern NOT delivered at the inhibited terminal boundary");
+	// Conservation control: the next clean terminal boundary runs the real
+	// catch-up block; the review fails (~3x1s retries, unknown provider) and the
+	// block delivers the SURVIVING concern best-effort.
+	h.state.pending = false;
+	await h.handlers.turn_end({ message: h.terminalMsg, toolResults: [] }, h.ctx);
+	const notes = h.sent.flatMap(([m]) => m.details?.notes ?? []).map((n) => n.note);
+	assert.ok(notes.some((n) => n.includes("HELDCONCERN")), "conserved concern delivered at the next real boundary");
 });
 
 // ===========================================================================

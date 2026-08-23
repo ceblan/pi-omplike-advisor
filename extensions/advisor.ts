@@ -1263,6 +1263,13 @@ export default function (pi: ExtensionAPI) {
 	// See [[extensions/nal-extension#Activation Extension]].
 	let advEnablePending = false;
 
+	// Outcome of the last advisor settle (set in flushSettledAdvice, which
+	// fires as the onSettled callback). The /adv auto-drain gate requires
+	// "ok": a FAILED batch (3 review errors) leaves the queue empty and
+	// rt.idle true with nothing held — but failure is not a drain, so the
+	// window must stay open for the advisor to recover on a later turn.
+	let lastSettleOutcome: "ok" | "failed" | undefined = undefined;
+
 	// Lazily-built advisor state, rebuilt when cwd/model changes or session resets.
 	let runtime: AdvisorRuntime | undefined;
 	let activeModelLabel: string | undefined;
@@ -1442,6 +1449,7 @@ export default function (pi: ExtensionAPI) {
 	// policy instead of creating a late-callback delivery path. This synchronous
 	// callback drains before a runTurnBlock waiter resumes; the latter then sees empty.
 	function flushSettledAdvice(outcome: "ok" | "failed"): void {
+		lastSettleOutcome = outcome;
 		if (outcome !== "ok" || !runtime || handoffInProgress()) return;
 		if (turnState === "ended-terminal") {
 			const notes = runtime.takeAllAdvice();
@@ -1494,6 +1502,7 @@ export default function (pi: ExtensionAPI) {
 		// a stale autoDrainActive would review a fresh transcript.
 		autoDrainActive = false;
 		advEnablePending = false;
+		lastSettleOutcome = undefined;
 		recomputeEnabled();
 	}
 
@@ -1675,13 +1684,15 @@ export default function (pi: ExtensionAPI) {
 		// advisor callback from the still-running review can't restart the stopped run.
 		if ((ctx as any).signal?.aborted) autoResumeSuppressed = true;
 		// /adv auto-drain: close the window only at a real terminal boundary,
-		// after the catch-up block, when the advisor has settled AND holds
-		// nothing. Any other path (non-terminal, pending input, handoff, timeout
-		// with requeued nits, failed review leaving held advice) keeps the window
-		// open. Placed here — not in flushSettledAdvice — so it can't fire on a
-		// stale "terminal" left by a batch that settled mid-await (turnState is
-		// set synchronously before the ensureRuntime/push awaits).
-		if (terminal && autoDrainActive && rt.idle && !rt.hasHeld) {
+		// after the catch-up block, when the advisor has settled SUCCESSFULLY
+		// AND holds nothing. Any other path (non-terminal, pending input,
+		// handoff, timeout with requeued nits, failed review) keeps the window
+		// open — a failed batch leaves the queue empty (idle, nothing held)
+		// without draining anything, so it must not auto-off. Placed here —
+		// not in flushSettledAdvice — so it can't fire on a stale "terminal"
+		// left by a batch that settled mid-await (turnState is set
+		// synchronously before the ensureRuntime/push awaits).
+		if (terminal && autoDrainActive && rt.idle && !rt.hasHeld && lastSettleOutcome === "ok") {
 			autoDrainActive = false;
 			recomputeEnabled();
 		}

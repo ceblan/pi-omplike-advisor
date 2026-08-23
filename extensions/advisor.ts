@@ -384,6 +384,7 @@ function renderToolArgs(args: Record<string, unknown> | undefined): string {
 	return entries.map(([k, v]) => `${k}:${renderArgValue(v, "  ", 0)}`).join("\n");
 }
 
+// @lat: [[lat#pi-omplike-advisor#Structured Content Blocks]]
 // Format one primary turn (optionally preceded by the user prompt) as a markdown
 // string with REAL newlines throughout (renderToolArgs keeps arg content verbatim).
 // The sections are joined with explicit "\n\n" here so the boundary never depends on
@@ -461,6 +462,7 @@ export function formatTurnDelta(opts: {
 // block whose internal section separators ("\n\n") are explicit, so nothing depends
 // on how a provider joins multiple content parts within a message. Between turns:
 // OpenAI-family endpoints (OpenRouter, the default) keep them as distinct turns;
+// @lat: [[lat#pi-omplike-advisor#Structured Content Blocks]]
 // Anthropic-family folds consecutive user turns into one (\n-joined, per the Messages
 // API). Each turn starts with a #### / ### header, so it stays legible either way,
 // and arg content rides verbatim (real newlines, no \n-escaping) — the whole point.

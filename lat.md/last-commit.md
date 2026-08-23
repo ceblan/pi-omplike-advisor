@@ -6,10 +6,10 @@ Managed by the documentator subagent. Stores the last git commit reviewed for do
 
 Current HEAD commit at the time of the last documentator run.
 
- - Branch: main
- - CommitHash: f9dfac2f9ebe99a5a1a4bc72efc926b56460932a
+ - Branch: ceb-activation-flip
+ - CommitHash: afbb00229b60a28cebf1cec7ad8c9dac592e1540
  - Author: Carlos Estrada <carlos@iterando.net>
- - AuthorDate: Fri Jul 10 20:44:37 2026 +0200
+ - AuthorDate: Sun Aug 23 22:16:59 2026 +0200
  - Commit: Carlos Estrada <carlos@iterando.net>
- - CommitDate: Fri Jul 10 20:44:37 2026 +0200
- - CommitMessage: advisor state per session not global
+ - CommitDate: Sun Aug 23 22:16:59 2026 +0200
+ - CommitMessage: Drain gate: require successful settle — failure is not a drain

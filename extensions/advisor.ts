@@ -3,7 +3,10 @@
  * turn and injects concise advice inline. Port of oh-my-pi's advisor onto
  * upstream pi's extension API.
  *
- * Enable with `/advisor on` (persisted). The advisor model defaults to
+ * Off by default. Enable persistently with `/advisor on` (saved per session),
+ * or for one task with `/adv <prompt>` (semi-persistent: stays on until the
+ * advisor queue drains, then auto-off). `/advisor off` prevails over either.
+ * The advisor model defaults to
  * openrouter/z-ai/glm-5.2 (override via an "advisor" entry in modes.json).
  *
  * Delivery model. Every advise() call enters one shared queue; only primary turn
@@ -1111,18 +1114,16 @@ function agentDir(): string {
 	return path.join(os.homedir(), ".pi", "agent");
 }
 
-const LEGACY_STATE_FILE = () => path.join(agentDir(), ".advisor-state.json");
-
 // @lat: [[lat#pi-omplike-advisor#Advisor State (on/off)]]
 function loadEnabled(sessionFile?: string): boolean {
-	// Opt-out: enabled unless explicitly turned off (`/advisor off`).
-	// Per-session: if no sessionFile, default to enabled.
-	if (!sessionFile) return true;
+	// Opt-in: disabled unless explicitly turned on (`/advisor on`).
+	// Per-session: if no sessionFile, default to disabled.
+	if (!sessionFile) return false;
 	const stateFile = resolveStateFileFromSession(sessionFile);
 	try {
-		return JSON.parse(fs.readFileSync(stateFile, "utf8")).enabled !== false;
+		return JSON.parse(fs.readFileSync(stateFile, "utf8")).enabled === true;
 	} catch {
-		return true;
+		return false;
 	}
 }
 // @lat: [[lat#pi-omplike-advisor#Advisor State (on/off)]]
@@ -1238,13 +1239,29 @@ function loadSystemPrompt(cwd: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
-	let enabled = true; // default; overridden at session_start from per-session state
+	// Ownership split: two independent sources feed the single `enabled` gate
+	// that every guard reads. `manualEnabled` is persisted per session and owned
+	// by `/advisor on|off`; `autoDrainActive` is in-memory only, owned by `/adv`
+	// (semi-persistent until the advisor queue drains). `/advisor on|off`
+	// prevails over any open window.
+	let manualEnabled = false; // persisted, owned by /advisor on|off
+	let autoDrainActive = false; // in-memory, owned by /adv (semi-persistent until drain)
+	let enabled = false; // effective = manualEnabled || autoDrainActive; the only var guards read
 
-	// /nal bypass: per-turn flag to skip the advisor review for this prompt.
-	// Two-phase: pending (set by the nal:bypass event listener) → active
-	// (consumed at before_agent_start). See [[extensions/nal-extension#Nal Extension]].
-	let nalBypassPending = false;
-	let nalBypassActive = false;
+	// Single derivation point for `enabled` — every mutation of either ownership
+	// bit calls this so the two can't drift. Closure-local on purpose: it must
+	// capture THIS factory's bits (module-level state would leak across
+	// coexisting factory instances).
+	function recomputeEnabled(): void {
+		enabled = manualEnabled || autoDrainActive;
+	}
+
+	// /adv activation: two-phase enable so a mid-stream `/adv` never flips
+	// `enabled` synchronously in the command path (that would retroactively
+	// review the in-flight turn). pending (set by the activate:* event
+	// listeners) → consumed at before_agent_start, where the window opens.
+	// See [[extensions/nal-extension#Activation Extension]].
+	let advEnablePending = false;
 
 	// Lazily-built advisor state, rebuilt when cwd/model changes or session resets.
 	let runtime: AdvisorRuntime | undefined;
@@ -1460,7 +1477,7 @@ export default function (pi: ExtensionAPI) {
 				if (sf) {
 					_sessionFile = sf;
 					_traceFile = resolveTraceFileFromSession(sf);
-					enabled = loadEnabled(sf);
+					manualEnabled = loadEnabled(sf);
 				}
 			} catch {}
 		}
@@ -1471,6 +1488,13 @@ export default function (pi: ExtensionAPI) {
 		autoResumeSuppressed = false;
 		turnState = "ended-nonterminal";
 		hasPendingInput = () => false;
+		// Transient windows never survive a transcript replacement, nor does an
+		// unconsumed activation (queued /adv follow-up whose transcript was just
+		// replaced). Unconditional: the handoff path calls this with NO ctx, and
+		// a stale autoDrainActive would review a fresh transcript.
+		autoDrainActive = false;
+		advEnablePending = false;
+		recomputeEnabled();
 	}
 
 	// ---- build the advisor agent lazily (needs ctx for model/registry/cwd) ----
@@ -1559,19 +1583,19 @@ export default function (pi: ExtensionAPI) {
 	// here as well as at turn_start. This closes the only real pre-turn window without
 	// consulting isIdle() or maintaining a second terminal flag.
 	pi.on("before_agent_start", (event) => {
-		// /nal bypass: consume pending → active for THIS turn only. If no new
-		// pending was set (normal prompt), clear any stale active so a previous
-		// /nal turn can't leak into this one. Mirrors the lat.ts bypass. Done
-		// BEFORE the !enabled check so the flag never dangles while advisor is off.
-		nalBypassActive = nalBypassPending;
-		nalBypassPending = false;
+		// /adv|/full: consume the pending activation and open the auto-drain
+		// window. Consumption is unconditional (every prompt) so a pending enable
+		// can never dangle or leak. Done BEFORE the !enabled check: the consume
+		// itself flips enabled on for this turn. No ensureRuntime here — this
+		// hook has no ctx; the runtime stays lazy in turn_end.
+		if (advEnablePending) {
+			advEnablePending = false;
+			autoDrainActive = true;
+			recomputeEnabled();
+		}
 		if (!enabled) return;
 		autoResumeSuppressed = false;
 		turnState = "running";
-		// /nal: skip ONLY the prompt capture for this turn. The resets above stay
-		// unconditional on the enabled path: a prior turn's async review may still
-		// be draining and its boundary-flush path reads those flags.
-		if (nalBypassActive) return;
 		pendingUserPrompt = event.prompt;
 	});
 
@@ -1586,10 +1610,7 @@ export default function (pi: ExtensionAPI) {
 	// pushing, run the catch-up block: this hook is awaited by the agent loop, so
 	// awaiting here stalls the primary's next step until the advisor catches up.
 	pi.on("turn_end", async (event, ctx) => {
-		// /nal: the whole turn is bypassed — no delta push, no nit flush, no catch-up
-		// block. turnState intentionally stays "running" so a late-settling review
-		// can't deliver into the bypassed turn's wake either.
-		if (!enabled || nalBypassActive) return;
+		if (!enabled) return;
 
 		// Refresh the pending-input probe even on the early returns below, so a
 		// late settle callback consults a current value.
@@ -1653,6 +1674,17 @@ export default function (pi: ExtensionAPI) {
 		// If the user aborted (Escape) around the block, suppress auto-resume so a late
 		// advisor callback from the still-running review can't restart the stopped run.
 		if ((ctx as any).signal?.aborted) autoResumeSuppressed = true;
+		// /adv auto-drain: close the window only at a real terminal boundary,
+		// after the catch-up block, when the advisor has settled AND holds
+		// nothing. Any other path (non-terminal, pending input, handoff, timeout
+		// with requeued nits, failed review leaving held advice) keeps the window
+		// open. Placed here — not in flushSettledAdvice — so it can't fire on a
+		// stale "terminal" left by a batch that settled mid-await (turnState is
+		// set synchronously before the ensureRuntime/push awaits).
+		if (terminal && autoDrainActive && rt.idle && !rt.hasHeld) {
+			autoDrainActive = false;
+			recomputeEnabled();
+		}
 		// Refresh the footer cost after the advisor caught up (review cost is now in).
 		updateStatus(ctx);
 	});
@@ -1677,10 +1709,14 @@ export default function (pi: ExtensionAPI) {
 	// (low-level sessionManager.newSession()), so reset off this explicit signal.
 	pi.events.on(HANDOFF_SESSION_REPLACED_CHANNEL, () => resetAdvisorState());
 
-	// @lat: [[lat#pi-omplike-advisor#/nal Bypass]]
-	// /nal: receive the bypass signal from the nal extension (shared event bus).
-	pi.events.on("nal:bypass", () => {
-		nalBypassPending = true;
+	// @lat: [[lat#pi-omplike-advisor#/adv Activation]]
+	// /adv|/full: receive the activation signal from the activator extension
+	// (shared event bus). Payload-free channels: only sets the pending flag.
+	pi.events.on("activate:adv", () => {
+		advEnablePending = true;
+	});
+	pi.events.on("activate:full", () => {
+		advEnablePending = true;
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
@@ -1708,7 +1744,8 @@ export default function (pi: ExtensionAPI) {
 			const arg = args.trim().toLowerCase();
 
 			if (arg === "status" || arg === "") {
-				const state = enabled ? "enabled" : "disabled";
+				const source = manualEnabled ? " (manual)" : autoDrainActive ? " (auto-drain window)" : "";
+				const state = enabled ? `enabled${source}` : "disabled";
 				if (!enabled) {
 					ctx.ui.notify(`advisor ${state}`, "info");
 					updateStatus(ctx);
@@ -1731,16 +1768,31 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (arg === "on") {
-				enabled = true;
+				manualEnabled = true;
 				saveEnabled(true, _sessionFile);
+				// Manual-on prevails over any transient window: clear it (and any
+				// unconsumed activation) so the drain check — which requires
+				// autoDrainActive — can never switch a manual-on back off, and a
+				// stale pending can't later mark this manual-on as transient.
+				autoDrainActive = false;
+				advEnablePending = false;
+				recomputeEnabled();
 				const rt = await ensureRuntime(ctx as any);
 				updateStatus(ctx);
 				ctx.ui.notify(rt ? `advisor on — ${activeModelLabel}` : `advisor on, but no advisor model available`, rt ? "info" : "warning");
 				return;
 			}
 			if (arg === "off") {
-				enabled = false;
+				manualEnabled = false;
 				saveEnabled(false, _sessionFile);
+				// Off prevails over any open /adv window. The advEnablePending clear
+				// is required, not cosmetic: a mid-stream `/adv foo` sets pending and
+				// queues the follow-up; an uncleared pending would be consumed at the
+				// next before_agent_start and re-enable the advisor — violating
+				// off-precedence.
+				autoDrainActive = false;
+				advEnablePending = false;
+				recomputeEnabled();
 				teardown();
 				updateStatus(ctx);
 				ctx.ui.notify("advisor off", "info");

@@ -8,26 +8,25 @@ The core extension file is [[extensions/advisor.ts]]. It exports a default facto
 
 ## Advisor State (on/off)
 
-State is per-session: each session has its own on/off file under `~/.pi/agent/advisor/` (same layout as trace files). Enabled by default; `/advisor off` affects only the current session.
+State is per-session: each session has its own on/off file under `~/.pi/agent/advisor/` (same layout as trace files). **Disabled by default** (since 2026-08-23); `/advisor on|off` affects only the current session.
 
-[[extensions/advisor.ts#resolveStateFileFromSession]] derives the per-session path from the session JSONL file. [[extensions/advisor.ts#loadEnabled]] reads the JSON file; returns `true` if absent or no session context. [[extensions/advisor.ts#saveEnabled]] writes `{ enabled }` to the per-session file.
+[[extensions/advisor.ts#resolveStateFileFromSession]] derives the per-session path from the session JSONL file. [[extensions/advisor.ts#loadEnabled]] reads the JSON file; opt-in — returns `false` if absent or no session context. [[extensions/advisor.ts#saveEnabled]] writes `{ enabled }` to the per-session file (only ever the manual bit).
 
-The `enabled` closure variable is set to `true` at registration and overridden at `session_start` from the per-session file. When a per-session file doesn't exist yet, a one-time migration checks the legacy global `~/.pi/agent/.advisor-state.json` — if it says `enabled: false`, that state is inherited into the new per-session file so existing opt-outs are preserved. The legacy file (`LEGACY_STATE_FILE`) is only read for migration, never written.
+Two ownership bits feed the single `enabled` gate every guard reads, derived via `recomputeEnabled()`: `manualEnabled` (persisted per session, owned by `/advisor on|off`) and `autoDrainActive` (in-memory only, owned by `/adv` — see [[lat#pi-omplike-advisor#/adv Activation]]). `/advisor on|off` prevails over an open window: `on` clears the window so the drain check can never switch a manual-on back off; `off` kills the window (and any unconsumed pending activation) immediately.
 
-`_sessionFile` is a module-level var set at `session_start` (and refreshed in `resetAdvisorState`) so `/advisor on|off` can persist to the correct per-session path. Sessions without a `sessionManager` default to enabled and can toggle in-memory only (no persistence).
+`_sessionFile` is a module-level var set at `session_start` (and refreshed in `resetAdvisorState`) so `/advisor on|off` can persist to the correct per-session path. Sessions without a `sessionManager` default to disabled and can toggle in-memory only (no persistence).
 
-## /nal Bypass
+Reload edge: a plain `/reload` does not re-run `resetAdvisorState`, so a persisted `{enabled:true}` is not re-read until the next new/resume/fork — the advisor shows OFF after `/reload` even for opted-in sessions. Workaround: `/advisor on` again.
 
-The user-level `/nal <prompt>` command (`~/.pi/agent/extensions/nal.ts`) skips the advisor review for a single turn by emitting `nal:bypass` on the shared `pi.events` bus.
+## /adv Activation
 
-The nal extension emits `nal:bypass`, then re-sends the prompt as a follow-up user message. advisor.ts listens and drives a two-phase flag: `nalBypassPending` (set by the listener) → `nalBypassActive` (consumed at `before_agent_start`, BEFORE the `!enabled` check so it never dangles while disabled). Consumption happens on every prompt, so a bypass can never leak into a later normal turn, and the streaming case is handled: an in-flight turn still reads `nalBypassActive === false` and is reviewed normally; only the follow-up `/nal` turn consumes the pending flag.
+The user-level `/adv <prompt>` command (`~/.pi/agent/extensions/nal.ts`) turns the advisor on semi-persistently by emitting `activate:adv` (or `activate:full`) on the shared `pi.events` bus.
 
-When active:
+The activator extension emits the payload-free channel, then re-sends the prompt as a follow-up user message — only from an idle agent with an empty queue (mid-run and queued-input activations are rejected with a warning, because a mid-run follow-up folds into the active run without firing `before_agent_start` and the flag would bind to the wrong turn). advisor.ts listens and sets `advEnablePending` — a two-phase enable consumed at the NEXT `before_agent_start` (BEFORE the `!enabled` check), which sets `autoDrainActive = true` and recomputes `enabled`. Never set synchronously in the command path: a mid-stream `/adv` must not retroactively review the in-flight turn. Consumption is unconditional (every prompt), so a pending enable can never dangle or leak.
 
-- `before_agent_start` skips ONLY the `pendingUserPrompt` capture; the `autoResumeSuppressed`/`turnState = "running"` resets stay unconditional so a still-draining prior review's boundary-flush path reads fresh flags.
-- `turn_end` early-returns before recording terminality: no delta push, no nit flush, no catch-up block. `turnState` stays `"running"` so a late-settling review can't deliver into the bypassed turn's wake either.
+The window closes by auto-drain, placed in `turn_end` AFTER `runTurnBlock` (never in `flushSettledAdvice`): only when `terminal && autoDrainActive && rt.idle && !rt.hasHeld`. At that point the terminal delta's review has settled (timed out → `rt.idle` false; failed → held advice survives → `rt.hasHeld` true — both keep the window open) and `takeAllAdvice()` has drained the queue. The placement is race-free: `turnState` is set synchronously before the `ensureRuntime`/`push` awaits, so a batch settling mid-await can't trick a global flush path into seeing a stale "terminal". Early returns between `push` and `runTurnBlock` (handoff, pending input) skip the drain deliberately — those boundaries are not real.
 
-Inert without the nal extension: the listener never fires, the flags stay false, behavior is unchanged. Subagents are separate processes and are NOT bypassed. The nal extension's own docs live in the user-level lat.md (`~/.pi/lat.md/extensions/nal-extension.md`).
+Transient windows never survive a transcript replacement: `resetAdvisorState` clears `autoDrainActive` and `advEnablePending` unconditionally (the handoff path calls it with no ctx). `/advisor on|off` prevails — see [[lat#pi-omplike-advisor#Advisor State (on/off)]]. Inert without the activator extension: the listener never fires, the flag stays false. Subagents are separate processes and are NOT activated from the parent. The activator extension's own docs live in the user-level lat.md (`~/.pi/lat.md/extensions/nal-extension.md`).
 
 ## Delivery Model
 

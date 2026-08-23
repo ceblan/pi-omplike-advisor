@@ -74,11 +74,16 @@ packages.)
 
 ## Usage
 
-- `/advisor` or `/advisor status` — show whether the advisor is on and which
-  model it is using.
-- `/advisor on` — enable the advisor (persisted; it is on by default unless
-  explicitly turned off).
+- `/advisor` or `/advisor status` — show whether the advisor is on (and
+  whether manually or via an auto-drain window) and which model it is using.
+- `/advisor on` — enable the advisor (persisted; it is **off by default**
+  unless explicitly turned on).
 - `/advisor off` — disable the advisor (persisted).
+
+The companion activator extension (`nal.ts`, user-level) provides
+`/adv <prompt>`: run one prompt with the advisor on, semi-persistently — it
+stays on until the advisor queue drains, then turns itself off.
+`/advisor on|off` prevails over that window.
 
 ## Configuration
 

@@ -1594,6 +1594,15 @@ export default function (pi: ExtensionAPI) {
 	// here as well as at turn_start. This closes the only real pre-turn window without
 	// consulting isIdle() or maintaining a second terminal flag.
 	pi.on("before_agent_start", (event) => {
+		// @lat: [[lat#pi-omplike-advisor#/adv Activation]]
+		// Env-based activation (child subagent): PI_ACTIVATE_ADV from the
+		// parent's `activate` param. One-shot: delete immediately so it can't
+		// leak into a later turn or a grandchild spawn. Read here (not
+		// session_start) so it lands after resetAdvisorState.
+		if (process.env.PI_ACTIVATE_ADV === "1") {
+			advEnablePending = true;
+			delete process.env.PI_ACTIVATE_ADV;
+		}
 		// /adv|/full: consume the pending activation and open the auto-drain
 		// window. Consumption is unconditional (every prompt) so a pending enable
 		// can never dangle or leak. Done BEFORE the !enabled check: the consume

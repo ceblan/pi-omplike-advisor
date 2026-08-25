@@ -1593,14 +1593,27 @@ export default function (pi: ExtensionAPI) {
 	// User preflight happens before Pi starts streaming, so mark the turn running
 	// here as well as at turn_start. This closes the only real pre-turn window without
 	// consulting isIdle() or maintaining a second terminal flag.
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", (event, ctx) => {
 		// @lat: [[lat#pi-omplike-advisor#/adv Activation]]
-		// Env-based activation (child subagent): PI_ACTIVATE_ADV from the
-		// parent's `activate` param. One-shot: delete immediately so it can't
-		// leak into a later turn or a grandchild spawn. Read here (not
-		// session_start) so it lands after resetAdvisorState.
+		// Env-based activation (child subagent `activate` param / handoff-split
+		// directive): PI_ACTIVATE_ADV → SESSION-PERSISTENT enable, equivalent to
+		// /advisor on (manual), NOT the /adv auto-drain window. Persisted per
+		// session file so a resume stays on; /advisor off is the only escape.
+		// One-shot: delete immediately so it can't leak into a grandchild spawn.
 		if (process.env.PI_ACTIVATE_ADV === "1") {
-			advEnablePending = true;
+			manualEnabled = true;
+			try {
+				const sf = (ctx as any)?.sessionManager?.getSessionFile?.() ?? _sessionFile;
+				if (sf) {
+					_sessionFile = sf;
+					saveEnabled(true, sf);
+				}
+			} catch {}
+			// Same reasoning as /advisor on: manual prevails over any transient
+			// window, so the drain check can never switch it back off.
+			autoDrainActive = false;
+			advEnablePending = false;
+			recomputeEnabled();
 			delete process.env.PI_ACTIVATE_ADV;
 		}
 		// /adv|/full: consume the pending activation and open the auto-drain

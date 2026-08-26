@@ -1600,6 +1600,7 @@ export default function (pi: ExtensionAPI) {
 		// /advisor on (manual), NOT the /adv auto-drain window. Persisted per
 		// session file so a resume stays on; /advisor off is the only escape.
 		// One-shot: delete immediately so it can't leak into a grandchild spawn.
+		// @lat: [[lat#pi-omplike-advisor#/adv Activation#Env-based child activation]]
 		if (process.env.PI_ACTIVATE_ADV === "1") {
 			manualEnabled = true;
 			try {

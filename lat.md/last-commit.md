@@ -7,9 +7,9 @@ Managed by the documentator subagent. Stores the last git commit reviewed for do
 Current HEAD commit at the time of the last documentator run.
 
  - Branch: ceb-activation-flip
- - CommitHash: afbb00229b60a28cebf1cec7ad8c9dac592e1540
+ - CommitHash: 81358630e052f98558c1eb95d51ba32718172c3a
  - Author: Carlos Estrada <carlos@iterando.net>
- - AuthorDate: Sun Aug 23 22:16:59 2026 +0200
+ - AuthorDate: Tue Aug 25 15:12:28 2026 +0200
  - Commit: Carlos Estrada <carlos@iterando.net>
- - CommitDate: Sun Aug 23 22:16:59 2026 +0200
- - CommitMessage: Drain gate: require successful settle — failure is not a drain
+ - CommitDate: Tue Aug 25 15:12:28 2026 +0200
+ - CommitMessage: docs(advisor): env-based child activation is persistent /advisor on
